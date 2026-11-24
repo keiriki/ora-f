@@ -1,0 +1,82 @@
+2026-11-19  Initial ora-f extraction
+==================================
+
+Reviewed the MPM_F_solidWater linsolve common code, ppohsol setup/halo
+merge, ORA symbolic/numeric phases, and solver notes. MPM HEAD was e8dc717.
+The MPM source and its build/install trees were left untouched.
+
+The ora module exposes ora_plan, ora_symbolic and ora_numeric. The plan
+holds the assembled CRS, the owned range and the local-to-global map, and
+caches the value exchange and scatter indices. Numbering is contiguous in
+communicator rank order and local owned-row order, which matches MPM's
+component order for component-major input. Ownership may be supplied or
+derived by minimum communicator rank. The caller owns the communicator.
+MPI tags 10, 11 and 20 are reserved during the call. No alternate global
+numbering was added.
+
+The symbolic exchange uses matched halo positions for owner IDs and row
+lengths, then transmits only the columns of rows destined for the peer.
+Offsets, IDs, and symbolic message entries are int64. Local CRS and
+MPI counts use default integers. The mixed hash incorporates both halves
+of each key. Columns are deduplicated before sorting, and numeric adds
+local entries first and then received entries in halo-neighbor order.
+
+The four-rank CTest gathers physical-DOF triplets to rank zero and builds
+an independent dense matrix and CRS pattern. It checks duplicate entries,
+structural zeros, multiple components, four-way sharing, empty neighbors
+and segments, empty local partitions, numeric refresh, changed sparsity
+and explicit ownership on forced rebuild, and reversed/subcommunicators.
+A four-way shared scalar also checks the floating-point addition order.
+The Slurm job builds Intel Debug and Release, runs CTest for each and
+checks an installed-package consumer. With MPM_SOURCE set, it builds
+the current MPM linsolve and compares two component-order ORA snapshots
+through the assembled observer. The comparison feeds ora-f the same
+scaled local values seen by the MPM ORA kernel, before BC replacement,
+and checks the CRS structure and each real64 bit pattern.
+
+Source documentation differences
+- docs/solver/ppohsol.md section 10 uses a module variable ctx and
+  no-argument calls. Current code stores the cache in state%context
+  and the private binding requires the matrix and communicator.
+  ora-f exposes the plan explicitly.
+- ppohsol/README.md lists jobs/build-linsolve-ppohsol.sh and related
+  check/time scripts. The named files are absent from this checkout's
+  jobs directory. The optional comparison uses the current standalone
+  linsolve CMake source and the ppohsol-reuse-vec package directly.
+- The MPM README correctly documents an int32 global-row ceiling.
+  ora-f exchanges global IDs as int64 and does not downcast them.
+
+Verification on laurel32
+- cmake --list-presets=all listed all four configure, build and test
+  presets. bash -n test/test.slurm.sh passed. Fortran free-form line
+  lengths were checked against 132 columns.
+  PASS static checks: shell syntax, preset parsing, Fortran line length and whitespace
+- mkdir -p "$LARGEDIR/ora-f" failed with "Read-only file system".
+  The session also denied creating the optional scratch directory
+  under ~/tmp. All job artifacts are configured to stay in LARGEDIR.
+- After module load PrgEnvIntel/2025, the Intel Debug configure command
+  cmake --preset intel-llvm-debug -B "$LARGEDIR/ora-f/build/intel-llvm-debug"
+  failed before compiler detection with "Unable to (re)create the
+  private pkgRedirects directory" on LARGEDIR.
+- timeout 15s sbatch --parsable test/test.slurm.sh (with MPM_SOURCE set)
+  repeatedly printed "Error creating slurm stream socket: Operation not
+  permitted" and timed out (exit 124). No job ID was issued. squeue
+  reported the same socket denial. No test or solver was run on login.
+- Pending in a session with write access to LARGEDIR and Slurm access:
+  Intel Debug/Release builds, four-rank CTest runs, installed package
+  validation and MPM bit comparison. GNU build/runtime and a physical
+  run with more than int32 global rows are also unverified.
+
+Verification (follow-up from the Claude session, Laurel)
+- Login-node builds: intel-llvm-debug (mpiifx) and GNU 8.5 gfortran via
+  Intel MPI mpif90 (I_MPI_F90=gfortran) both compile without errors.
+- Job 27025497: Debug and Release CTest PASS, installed package
+  (find_package(ora-f)) PASS. MPM comparison FAILED with "MPM solve
+  status" because the harness called ppoh_solve without ppoh_setup.
+  Harness bug only; fixed in test/compare_mpm.f90.
+- Job 27031190 (COMPLETED 0:0, 37 s): Debug and Release CTest PASS,
+  installed package PASS, "PASS MPM component: row_ptr, global col_ind
+  and value bits match at both steps". Outputs under
+  /LARGE0/gr10353/suzuyu/ora-f/27031190/.
+- Still unverified: run with more than int32 global rows; GNU runtime
+  (only compiled).

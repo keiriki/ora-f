@@ -1,0 +1,57 @@
+{
+  "version": 5,
+  "cmakeMinimumRequired": { "major": 3, "minor": 24, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Unix Makefiles",
+      "binaryDir": "${sourceDir}/build/${presetName}"
+    },
+    {
+      "name": "gnu-release",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_Fortran_COMPILER": "mpifort",
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "gnu-debug",
+      "inherits": "gnu-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_Fortran_FLAGS_DEBUG": "-g -O0 -fcheck=all -fbacktrace"
+      }
+    },
+    {
+      "name": "intel-llvm-release",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_Fortran_COMPILER": "mpiifx",
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_Fortran_FLAGS": "-fp-model precise"
+      }
+    },
+    {
+      "name": "intel-llvm-debug",
+      "inherits": "intel-llvm-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_Fortran_FLAGS_DEBUG": "-g -O0 -check all -check nouninit -traceback"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "gnu-release", "configurePreset": "gnu-release" },
+    { "name": "gnu-debug", "configurePreset": "gnu-debug" },
+    { "name": "intel-llvm-release", "configurePreset": "intel-llvm-release" },
+    { "name": "intel-llvm-debug", "configurePreset": "intel-llvm-debug" }
+  ],
+  "testPresets": [
+    { "name": "gnu-release", "configurePreset": "gnu-release", "output": { "outputOnFailure": true } },
+    { "name": "gnu-debug", "configurePreset": "gnu-debug", "output": { "outputOnFailure": true } },
+    { "name": "intel-llvm-release", "configurePreset": "intel-llvm-release", "output": { "outputOnFailure": true } },
+    { "name": "intel-llvm-debug", "configurePreset": "intel-llvm-debug", "output": { "outputOnFailure": true } }
+  ]
+}

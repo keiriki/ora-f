@@ -1,0 +1,13 @@
+{
+  "version": 5,
+  "configurePresets": [
+    {
+      "name": "local-intel",
+      "inherits": "intel-llvm-release",
+      "cacheVariables": {
+        "CMAKE_Fortran_COMPILER": "/path/to/mpiifx",
+        "CMAKE_INSTALL_PREFIX": "/path/to/install/ora-f"
+      }
+    }
+  ]
+}
