@@ -1,0 +1,34 @@
+2026-11-25  Optional sort-based column merge in ora_symbolic
+=======================================================
+
+Request: keep the hash-based merge as the default and add a hash-free
+alternative, selectable by an optional argument. Library feature only;
+not for the thesis.
+
+Change
+- ora_symbolic(..., dedup=) with public constants ora_dedup_hash (1,
+  default) and ora_dedup_sort (2). Any other value aborts.
+- sort: for each owned row, gather all local and received global columns,
+  sort (existing sort_columns), drop duplicates, and find each entry's slot
+  by binary search (new ora_sort:find_column). The hash table, touched list
+  and slot map are allocated only in hash mode.
+- Both modes give the same row_ptr, col_ind, local_slot and recv_slot, so
+  ora_numeric and the floating-point addition order are unchanged.
+- dedup is ignored when ora_symbolic returns early (plan exists, no rebuild).
+
+Tests
+- test_ora runs every existing case (world, empty halo segments,
+  node-interleaved owned order, empty ranks, four-way sum order, reversed
+  ranks, paired subcommunicator) once per method, against the same
+  independent dense reference.
+- Job: test/test.slurm.sh (Intel Debug and Release CTest, installed-package
+  consumer), result recorded below.
+
+Not done
+- No timing comparison of the two methods. symbolic runs once per mesh in
+  MPM-FEM, so the difference does not affect per-step time.
+
+Result
+- Job 27207054 COMPLETED 0:0 (27 s). Debug and Release: CTest 1/1 passed,
+  every case PASS for both dedup=hash and dedup=sort. Installed-package
+  consumer four-rank test PASS. Output: $LARGEDIR/ora-f/27207054{,.out,.err}.

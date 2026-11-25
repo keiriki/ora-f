@@ -4,31 +4,34 @@ program test_ora
   use ora
   implicit none
   integer, parameter :: ndof=18, max_nz=2*ndof**2, max_global=4*ndof
-  integer :: ierr, rank, nproc, rev, sub
+  integer :: ierr, rank, nproc, rev, sub, method
 
   call MPI_Init(ierr)
   call MPI_Comm_rank(MPI_COMM_WORLD,rank,ierr)
   call MPI_Comm_size(MPI_COMM_WORLD,nproc,ierr)
   call require(nproc == 4,MPI_COMM_WORLD,'needs four ranks')
 
-  call check_grid(MPI_COMM_WORLD,'world',.false.,.false.)
-  call check_grid(MPI_COMM_WORLD,'empty halo segments',.true.,.false.)
-  call check_grid(MPI_COMM_WORLD,'node-interleaved owned order',.false.,.true.)
-  call check_empty(MPI_COMM_WORLD)
-  call check_sum_order(MPI_COMM_WORLD)
+  do method = ora_dedup_hash, ora_dedup_sort
+    if (rank == 0) print '(a)', 'dedup = '//trim(merge('hash','sort',method == ora_dedup_hash))
+    call check_grid(MPI_COMM_WORLD,'world',.false.,.false.,method)
+    call check_grid(MPI_COMM_WORLD,'empty halo segments',.true.,.false.,method)
+    call check_grid(MPI_COMM_WORLD,'node-interleaved owned order',.false.,.true.,method)
+    call check_empty(MPI_COMM_WORLD,method)
+    call check_sum_order(MPI_COMM_WORLD,method)
 
-  call MPI_Comm_split(MPI_COMM_WORLD,0,-rank,rev,ierr)
-  call check_grid(rev,'reversed ranks',.false.,.false.)
-  call MPI_Comm_free(rev,ierr)
+    call MPI_Comm_split(MPI_COMM_WORLD,0,-rank,rev,ierr)
+    call check_grid(rev,'reversed ranks',.false.,.false.,method)
+    call MPI_Comm_free(rev,ierr)
 
-  call MPI_Comm_split(MPI_COMM_WORLD,mod(rank,2),rank,sub,ierr)
-  call check_grid(sub,'paired subcommunicator',.false.,.false.)
-  call MPI_Comm_free(sub,ierr)
+    call MPI_Comm_split(MPI_COMM_WORLD,mod(rank,2),rank,sub,ierr)
+    call check_grid(sub,'paired subcommunicator',.false.,.false.,method)
+    call MPI_Comm_free(sub,ierr)
+  end do
   if (rank == 0) print '(a)', 'PASS ora: exact assembled CRS, values, and local-to-global map'
   call MPI_Finalize(ierr)
 contains
-  subroutine check_grid(comm, label, isolated, node_order)
-    integer, intent(in) :: comm
+  subroutine check_grid(comm, label, isolated, node_order, dedup)
+    integer, intent(in) :: comm, dedup
     character(*), intent(in) :: label
     logical, intent(in) :: isolated, node_order
     type(ora_plan) :: plan
@@ -77,7 +80,7 @@ contains
         rp(i+1) = nz+1
       end do
       if (step < 3) then
-        call ora_symbolic(plan,rp,ci(:nz),peers(:nb),hp(:nb+1),hl(:nh),comm)
+        call ora_symbolic(plan,rp,ci(:nz),peers(:nb),hp(:nb+1),hl(:nh),comm,dedup=dedup)
       else
         owned = .true.
         do k = 1, nb
@@ -95,7 +98,7 @@ contains
           end do
         end if
         call ora_symbolic(plan,rp,ci(:nz),peers(:nb),hp(:nb+1),hl(:nh),comm,owned, &
-          force_rebuild=.true.,owned_order=ordered)
+          force_rebuild=.true.,owned_order=ordered,dedup=dedup)
       end if
       call ora_numeric(plan,vals(:nz))
       call check_reference(comm,plan,ids,rp,ci(:nz),vals(:nz),step == 3,node_order .and. step == 3)
@@ -208,29 +211,29 @@ contains
     call require(plan%row_ptr(last-offset+1) == k .and. size(plan%col_ind) == k-1,comm,'row_ptr end and nnz')
   end subroutine check_reference
 
-  subroutine check_empty(comm)
-    integer, intent(in) :: comm
+  subroutine check_empty(comm, dedup)
+    integer, intent(in) :: comm, dedup
     type(ora_plan) :: plan
     integer :: me, n, i
     integer :: empty(0)
 
     call MPI_Comm_rank(comm,me,ierr)
     n = merge(0,1,me == 0)
-    call ora_symbolic(plan,[(1,i=0,n)],empty,empty,[1],empty,comm)
+    call ora_symbolic(plan,[(1,i=0,n)],empty,empty,[1],empty,comm,dedup=dedup)
     call ora_numeric(plan,[real(real64) ::])
     call require(plan%row_start == max(1,me) .and. plan%row_end == me,comm,'empty case row range')
     call require(all(plan%row_ptr == 1) .and. size(plan%row_ptr) == n+1 .and. size(plan%val) == 0,comm,'empty CRS')
     if (me == 0) print '(a)', 'PASS empty neighbor lists, empty rows, and rank with no local DOFs'
   end subroutine check_empty
 
-  subroutine check_sum_order(comm)
-    integer, intent(in) :: comm
+  subroutine check_sum_order(comm, dedup)
+    integer, intent(in) :: comm, dedup
     type(ora_plan) :: plan
     real(real64), parameter :: contributions(0:3) = [1.0e16_real64,2.0_real64,1.0_real64,-1.0e16_real64]
     integer :: me, i
 
     call MPI_Comm_rank(comm,me,ierr)
-    call ora_symbolic(plan,[1,2],[1],pack([(i,i=3,0,-1)],[(i /= me,i=3,0,-1)]),[1,2,3,4],[1,1,1],comm)
+    call ora_symbolic(plan,[1,2],[1],pack([(i,i=3,0,-1)],[(i /= me,i=3,0,-1)]),[1,2,3,4],[1,1,1],comm,dedup=dedup)
     call ora_numeric(plan,[contributions(me)])
     if (me == 0) then
       call require(size(plan%val) == 1,comm,'sum-order nonzero count')

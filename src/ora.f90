@@ -2,10 +2,12 @@ module ora
   use iso_fortran_env, only: int64, real64, error_unit
   use mpi
   use ora_hash, only: hash_slot
-  use ora_sort, only: sort_columns
+  use ora_sort, only: sort_columns, find_column
   implicit none
   private
-  public :: ora_plan, ora_symbolic, ora_numeric
+  public :: ora_plan, ora_symbolic, ora_numeric, ora_dedup_hash, ora_dedup_sort
+  ! Row column merge in ora_symbolic: hash table, or sort plus binary search.
+  integer, parameter :: ora_dedup_hash=1, ora_dedup_sort=2
 
   type :: ora_plan
     private
@@ -19,11 +21,12 @@ module ora
     real(real64), allocatable :: send_values(:), recv_values(:)
   end type ora_plan
 contains
-  subroutine ora_symbolic(plan, row_ptr, col_idx, peers, halo_ptr, halo_lid, comm, owned, force_rebuild, owned_order)
+  subroutine ora_symbolic(plan, row_ptr, col_idx, peers, halo_ptr, halo_lid, comm, owned, force_rebuild, owned_order, &
+    dedup)
     type(ora_plan), intent(inout) :: plan
     integer, intent(in) :: row_ptr(:), col_idx(:), peers(:), halo_ptr(:), halo_lid(:), comm
     logical, optional, intent(in) :: owned(:), force_rebuild
-    integer, optional, intent(in) :: owned_order(:)
+    integer, optional, intent(in) :: owned_order(:), dedup
     integer(int64), allocatable, asynchronous :: send_meta(:), recv_meta(:), send_cols(:), recv_cols(:)
     integer(int64), allocatable :: keys(:), columns(:)
     integer, allocatable :: owner(:), seen(:), owned_rows(:), recv_row_ptr(:), fill_pos(:), recv_order(:)
@@ -31,7 +34,7 @@ contains
     integer :: rank, nproc, ierr, n, nb, i, j, k, lid, peer, count_owned, row, pos, m, pass, nunique
     integer :: last, idx, slot, width
     integer(int64) :: local_count, candidates
-    logical :: rebuild, inter
+    logical :: rebuild, inter, use_hash
 
     rebuild = .false.
     if (present(force_rebuild)) rebuild = force_rebuild
@@ -41,6 +44,11 @@ contains
     end if
 
     if (comm == MPI_COMM_NULL) error stop 'ora_symbolic requires a valid MPI communicator'
+    use_hash = .true.
+    if (present(dedup)) then
+      if (dedup /= ora_dedup_hash .and. dedup /= ora_dedup_sort) call fail(comm, 'unknown dedup method')
+      use_hash = dedup == ora_dedup_hash
+    end if
     call MPI_Comm_test_inter(comm,inter,ierr)
     if (ierr /= MPI_SUCCESS) call fail(comm, 'MPI_Comm_test_inter failed')
     if (inter) call fail(comm, 'expected an MPI intracommunicator')
@@ -181,7 +189,8 @@ contains
     if (any(recv_cols <= 0_int64)) call fail(comm, 'invalid received global column')
     deallocate(send_meta,recv_meta,send_cols,meta_ptr,owner,seen,fill_pos)
 
-    ! Reuse a row hash; clear only the slots touched by that row.
+    ! Merge each owned row's local and received columns. The hash table is reused across rows
+    ! and only the slots touched by a row are cleared.
     width = 0
     do row = 1, count_owned
       lid = owned_rows(row)
@@ -189,41 +198,74 @@ contains
       if (2*candidates+1 > huge(0)) call fail(comm, 'row hash exceeds local index range')
       width = max(width,int(candidates))
     end do
-    allocate(keys(2*width+1),source=0_int64)
-    allocate(columns(width),touched(width),slot_of(size(keys)))
+    allocate(columns(width))
+    if (use_hash) then
+      allocate(keys(2*width+1),source=0_int64)
+      allocate(touched(width),slot_of(size(keys)))
+    end if
     allocate(plan%row_ptr(count_owned+1),plan%local_slot(size(col_idx)))
     plan%row_ptr(1) = 1
     do pass = 1, 2
       do row = 1, count_owned
         lid = owned_rows(row)
         nunique = 0
-        do j = row_ptr(lid), row_ptr(lid+1)-1
-          call add_column(plan%local_to_global(col_idx(j)))
-        end do
-        do j = recv_row_ptr(row), recv_row_ptr(row+1)-1
-          call add_column(recv_cols(recv_order(j)))
-        end do
+        if (use_hash) then
+          do j = row_ptr(lid), row_ptr(lid+1)-1
+            call add_column(plan%local_to_global(col_idx(j)))
+          end do
+          do j = recv_row_ptr(row), recv_row_ptr(row+1)-1
+            call add_column(recv_cols(recv_order(j)))
+          end do
+        else
+          m = 0
+          do j = row_ptr(lid), row_ptr(lid+1)-1
+            m = m + 1
+            columns(m) = plan%local_to_global(col_idx(j))
+          end do
+          do j = recv_row_ptr(row), recv_row_ptr(row+1)-1
+            m = m + 1
+            columns(m) = recv_cols(recv_order(j))
+          end do
+          call sort_columns(columns(:m))
+          do j = 1, m
+            if (nunique > 0) then
+              if (columns(j) == columns(nunique)) cycle
+            end if
+            nunique = nunique + 1
+            columns(nunique) = columns(j)
+          end do
+        end if
         if (pass == 1) then
           last = plan%row_ptr(row)
           call add_count(last,nunique)
           plan%row_ptr(row+1) = last
         else
-          call sort_columns(columns(:nunique))
+          if (use_hash) call sort_columns(columns(:nunique))
           pos = plan%row_ptr(row)
           plan%col_ind(pos:pos+nunique-1) = columns(:nunique)
-          do j = 1, nunique
-            slot_of(hash_slot(keys,columns(j))) = pos+j-1
-          end do
-          do j = row_ptr(lid), row_ptr(lid+1)-1
-            slot = hash_slot(keys,plan%local_to_global(col_idx(j)))
-            plan%local_slot(j) = slot_of(slot)
-          end do
-          do j = recv_row_ptr(row), recv_row_ptr(row+1)-1
-            idx = recv_order(j)
-            plan%recv_slot(idx) = slot_of(hash_slot(keys,recv_cols(idx)))
-          end do
+          if (use_hash) then
+            do j = 1, nunique
+              slot_of(hash_slot(keys,columns(j))) = pos+j-1
+            end do
+            do j = row_ptr(lid), row_ptr(lid+1)-1
+              slot = hash_slot(keys,plan%local_to_global(col_idx(j)))
+              plan%local_slot(j) = slot_of(slot)
+            end do
+            do j = recv_row_ptr(row), recv_row_ptr(row+1)-1
+              idx = recv_order(j)
+              plan%recv_slot(idx) = slot_of(hash_slot(keys,recv_cols(idx)))
+            end do
+          else
+            do j = row_ptr(lid), row_ptr(lid+1)-1
+              plan%local_slot(j) = pos-1 + find_column(columns(:nunique),plan%local_to_global(col_idx(j)))
+            end do
+            do j = recv_row_ptr(row), recv_row_ptr(row+1)-1
+              idx = recv_order(j)
+              plan%recv_slot(idx) = pos-1 + find_column(columns(:nunique),recv_cols(idx))
+            end do
+          end if
         end if
-        keys(touched(:nunique)) = 0_int64
+        if (use_hash) keys(touched(:nunique)) = 0_int64
       end do
       if (pass == 1) allocate(plan%col_ind(plan%row_ptr(count_owned+1)-1))
     end do
