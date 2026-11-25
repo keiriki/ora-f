@@ -11,31 +11,33 @@ program test_ora
   call MPI_Comm_size(MPI_COMM_WORLD,nproc,ierr)
   call require(nproc == 4,MPI_COMM_WORLD,'needs four ranks')
 
-  call check_grid(MPI_COMM_WORLD,'world',.false.)
-  call check_grid(MPI_COMM_WORLD,'empty halo segments',.true.)
+  call check_grid(MPI_COMM_WORLD,'world',.false.,.false.)
+  call check_grid(MPI_COMM_WORLD,'empty halo segments',.true.,.false.)
+  call check_grid(MPI_COMM_WORLD,'node-interleaved owned order',.false.,.true.)
   call check_empty(MPI_COMM_WORLD)
   call check_sum_order(MPI_COMM_WORLD)
 
   call MPI_Comm_split(MPI_COMM_WORLD,0,-rank,rev,ierr)
-  call check_grid(rev,'reversed ranks',.false.)
+  call check_grid(rev,'reversed ranks',.false.,.false.)
   call MPI_Comm_free(rev,ierr)
 
   call MPI_Comm_split(MPI_COMM_WORLD,mod(rank,2),rank,sub,ierr)
-  call check_grid(sub,'paired subcommunicator',.false.)
+  call check_grid(sub,'paired subcommunicator',.false.,.false.)
   call MPI_Comm_free(sub,ierr)
   if (rank == 0) print '(a)', 'PASS ora: exact assembled CRS, values, and local-to-global map'
   call MPI_Finalize(ierr)
 contains
-  subroutine check_grid(comm, label, isolated)
+  subroutine check_grid(comm, label, isolated, node_order)
     integer, intent(in) :: comm
     character(*), intent(in) :: label
-    logical, intent(in) :: isolated
+    logical, intent(in) :: isolated, node_order
     type(ora_plan) :: plan
     integer :: me, np, peer, i, j, k, nz, nh, nb, step
     integer :: ids(ndof), remote(ndof), peers(3), hp(4), hl(3*ndof), rp(ndof+1), ci(max_nz)
     integer :: xy(2,ndof), remote_xy(2,ndof)
     real(real64) :: vals(max_nz)
     logical :: owned(ndof)
+    integer, allocatable :: ordered(:)
 
     call MPI_Comm_rank(comm,me,ierr)
     call MPI_Comm_size(comm,np,ierr)
@@ -81,10 +83,22 @@ contains
         do k = 1, nb
           if (peers(k) > me) owned(hl(hp(k):hp(k+1)-1)) = .false.
         end do
-        call ora_symbolic(plan,rp,ci(:nz),peers(:nb),hp(:nb+1),hl(:nh),comm,owned,force_rebuild=.true.)
+        if (node_order) then
+          ordered = pack([(j,j=1,ndof)],owned)
+          k = 0
+          do i = 1, ndof/2
+            do j = i, ndof, ndof/2
+              if (.not. owned(j)) cycle
+              k = k+1
+              ordered(k) = j
+            end do
+          end do
+        end if
+        call ora_symbolic(plan,rp,ci(:nz),peers(:nb),hp(:nb+1),hl(:nh),comm,owned, &
+          force_rebuild=.true.,owned_order=ordered)
       end if
       call ora_numeric(plan,vals(:nz))
-      call check_reference(comm,plan,ids,rp,ci(:nz),vals(:nz),step == 3)
+      call check_reference(comm,plan,ids,rp,ci(:nz),vals(:nz),step == 3,node_order .and. step == 3)
     end do
     if (me == 0) print '(a)', 'PASS '//label//' (initial, numeric refresh, forced rebuild with changed pattern and owners)'
   end subroutine check_grid
@@ -109,12 +123,12 @@ contains
     end do
   end subroutine grid_ids
 
-  subroutine check_reference(comm, plan, ids, rp, ci, vals, max_owner)
+  subroutine check_reference(comm, plan, ids, rp, ci, vals, max_owner, node_order)
     integer, intent(in) :: comm, ids(ndof), rp(ndof+1), ci(:)
     type(ora_plan), intent(in) :: plan
     real(real64), intent(in) :: vals(:)
-    logical, intent(in) :: max_owner
-    integer :: me, np, i, j, p, t, r, c, k, offset, n, g, first, last
+    logical, intent(in) :: max_owner, node_order
+    integer :: me, np, i, j, p, t, r, c, k, offset, n, g, first, last, lid
     integer :: all_ids(ndof,4), owner(max_global), number(max_global), offsets(0:4)
     integer :: triplet(2,max_nz), all_triplets(2,max_nz,4)
     real(real64) :: contribution(max_nz), all_values(max_nz,4), ref(max_global,max_global)
@@ -147,7 +161,9 @@ contains
       n = 0
       do p = 1, np
         do i = 1, ndof
-          g = all_ids(i,p)
+          lid = i
+          if (node_order) lid = (i-1)/2 + 1 + mod(i-1,2)*(ndof/2)
+          g = all_ids(lid,p)
           if (owner(g) /= p) cycle
           n = n+1
           number(g) = n

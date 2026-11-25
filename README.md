@@ -6,7 +6,7 @@ ORA（owned-row assembly）は、MPI の各ランクが自ランクの要素か�
 
 - `row_ptr` と `col_idx` は 1 始まりの局所 CRS です。行と列は同じ自由度番号を使い、`row_ptr` の末尾に非ゼロ要素数 + 1 を入れます。値は `real(real64)` で、記録順に渡します。
 - `peers` は `comm` 内の 0 始まりの隣接ランクです。`halo_ptr` と `halo_lid` は 1 始まりです。各ランク対で同じ自由度を同じ順に並べ、多重共有では互いに全共有相手を登録します。隣接ランクがいなければ `peers` と `halo_lid` は長さ 0、`halo_ptr=[1]` です。長さ 0 の区間も使えます。
-- 各自由度の所有ランクは 1 つです。全ランクで `owned` を省略すると、共有相手を含む最小ランクが所有します。`owned` を指定する場合は全ランクが局所行ごとの所有フラグを渡します。大域番号はランク順、各ランク内では所有行の局所番号順です。
+- 各自由度の所有ランクは 1 つです。全ランクで `owned` を省略すると、共有相手を含む最小ランクが所有します。`owned` を指定する場合は全ランクが局所行ごとの所有フラグを渡します。大域番号はランク順、各ランク内では既定で所有行の局所番号順です。`owned_order` に所有行の局所番号を各行 1 回ずつ、採番したい順に渡せます。順序を変えるときは `force_rebuild=.true.` を指定します。
 - `plan%row_ptr`、`plan%col_ind`、`plan%val` が所有行の CRS です。列は行内で昇順に並び、値は所有ランクの寄与、続いて `peers` の順に加算します。`offset`、`row_start:row_end`、`local_to_global`、`col_ind` は `integer(int64)` です。空の所有行範囲では `row_start=row_end+1` です。局所添字と MPI のメッセージ件数にはデフォルト整数を使います。
 - `local_to_global(i)-offset` は、局所自由度 `i` の大域番号が所有行範囲内にある場合、そのランクの所有ベクトル内の添字です。右辺の加算と解の共有自由度への配布は呼び出し側で行います。
 
@@ -34,7 +34,7 @@ cmake --install build/gnu-release --prefix /path/to/install/ora-f
 ctest --preset gnu-release
 ```
 
-Intel LLVM 用には `intel-llvm-release` と `intel-llvm-debug` があります。ローカルパスの設定には `misc/CMakeUserPresets.json.template` を使えます。Laurel ではリポジトリのルートからジョブを投入します。MPM との比較も行う場合は `MPM_SOURCE` に `MPM_F_solidWater` の絶対パスを設定して投入してください。
+Intel LLVM 用には `intel-llvm-release` と `intel-llvm-debug` があります。ローカルパスの設定には `misc/CMakeUserPresets.json.template` を使えます。Laurel ではリポジトリのルートからジョブを投入します。従来の MPM 内蔵 ORA と比較する場合は `MPM_SOURCE` に組み込み前の `MPM_F_solidWater` の絶対パスを設定してください。
 
 ```sh
 mkdir -p "$LARGEDIR/ora-f"
@@ -43,9 +43,8 @@ sbatch test/test.slurm.sh
 
 ## 今後の課題（性能）
 
-いずれも効果は小さい見込みで、実測（MPM の `[PPOHSOL-PREPROCESS] max_numeric`）はまだありません。
+いずれも効果は小さい見込みです。MPM の 3D パイピング（28 ランク、1 ランク約 12 万行・790 万非ゼロ）では `ora_numeric` が 1 回約 84 ms で、線形ソルバーの準備時間 0.48 s/ステップの 2 割弱でした（2026-11-24）。
 
 - `ora_numeric`: 自ランク分の加算を送受信の開始と `MPI_Waitall` の間に移し、通信を隠す。加算順序は変わらないのでビット一致を保てる
-- MPM から使うとき: `plan%val` を別配列へコピーせず、`move_alloc` か直接参照で ppOpen-SOL に渡す
 - `ora_numeric`: 全体のゼロ埋めを省き、各スロットの最初の寄与を代入にする。-0.0 でビットが変わりうる
 - `ora_symbolic`: 短い行の列ソートを挿入ソートにする。構造の再構築が頻繁な場合だけ効く

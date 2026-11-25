@@ -19,10 +19,11 @@ module ora
     real(real64), allocatable :: send_values(:), recv_values(:)
   end type ora_plan
 contains
-  subroutine ora_symbolic(plan, row_ptr, col_idx, peers, halo_ptr, halo_lid, comm, owned, force_rebuild)
+  subroutine ora_symbolic(plan, row_ptr, col_idx, peers, halo_ptr, halo_lid, comm, owned, force_rebuild, owned_order)
     type(ora_plan), intent(inout) :: plan
     integer, intent(in) :: row_ptr(:), col_idx(:), peers(:), halo_ptr(:), halo_lid(:), comm
     logical, optional, intent(in) :: owned(:), force_rebuild
+    integer, optional, intent(in) :: owned_order(:)
     integer(int64), allocatable, asynchronous :: send_meta(:), recv_meta(:), send_cols(:), recv_cols(:)
     integer(int64), allocatable :: keys(:), columns(:)
     integer, allocatable :: owner(:), seen(:), owned_rows(:), recv_row_ptr(:), fill_pos(:), recv_order(:)
@@ -81,7 +82,19 @@ contains
     if (rank == 0) plan%offset = 0_int64
     plan%row_start = plan%offset + 1
     plan%row_end = plan%offset + local_count
-    owned_rows = pack([(i,i=1,n)],owner == rank)
+    if (present(owned_order)) then
+      if (size(owned_order) /= count_owned) call fail(comm, 'invalid owned ordering length')
+      seen = 0
+      do i = 1, count_owned
+        lid = owned_order(i)
+        if (lid < 1 .or. lid > n) call fail(comm, 'ordered row out of range')
+        if (owner(lid) /= rank .or. seen(lid) /= 0) call fail(comm, 'invalid owned ordering')
+        seen(lid) = 1
+      end do
+      owned_rows = owned_order
+    else
+      owned_rows = pack([(i,i=1,n)],owner == rank)
+    end if
     allocate(plan%local_to_global(n),source=0_int64)
     allocate(plan%own_ranges(2,count_owned))
     do i = 1, count_owned
