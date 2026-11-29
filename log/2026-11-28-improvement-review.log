@@ -1,0 +1,45 @@
+2026-11-28  Improvement review (algorithm and implementation)
+==========================================================
+
+Read-only review by two independent agents with the same brief
+(~/tmp/ora-improve-brief.md): Claude Opus (effort max) and Codex
+gpt-6.2-astra (effort high). Opus also built compile-only probes with
+ifx 2025.0.4 and gfortran 8.5 in ~/tmp/ora-improve-asm. No executables
+or jobs were run. The resulting list is docs/TODO.md.
+
+Correction of premises
+- The caller measured so far is the fluid FEM in MPM_F_solidWater, not
+  MPM itself. Its mesh is fixed, but ora-f is a general library, so
+  ora_symbolic is assumed to run on every remesh. The user's target is
+  local change (AMR-like refinement, domain growing by a few cells);
+  global remesh or repartition simply calls ora_symbolic with
+  force_rebuild=.true..
+
+Complexity conclusions
+- ora_numeric is Theta(nnz + exchanged entries), already at the lower
+  bound; only constant factors remain.
+- ora_symbolic is expected O(sum c + sum u log u) per rank. Removing the
+  log factor (compact column ids + bucket passes) is possible in theory
+  but likely not faster in practice than the L1-resident per-row hash.
+- Order-level gains: incremental rebuild for local changes (heavy work
+  O(change); a linear O(nnz) relabel remains because offsets shift and
+  the output CRS is flat), and O(1) change detection via a structure
+  generation number instead of the caller's O(nnz) pattern compare.
+
+Key verified findings
+- ifx: the asynchronous attribute on the ora_numeric plan dummy makes
+  the hot loops reload descriptors (about 17 vs 5 instructions per local
+  entry); the same attribute on the symbolic locals is unnecessary.
+- ora_symbolic hashes each candidate 3-4 times and runs two passes;
+  hash_slot uses modulo (hardware divide).
+- ora_sort quicksort recurses to single elements, worst case O(n^2).
+- Robustness: stale plan reuse is undetected except for comm and value
+  count; one-sided peer lists hang in MPI_Waitall; plan%val is assumed
+  allocated; test_ora compares with == and cannot see -0.0.
+
+Sort libraries (user's own, MIT, int64 support, CMake packages):
+introsort-f (insertion cutoff 16, heapsort fallback, optional history
+permutation) and timsort-f (stable, galloping; gallop threshold is
+module state). introsort fits the per-row sort; history enables a
+single-sort slot assignment in sort mode; timsort only if senders send
+sorted rows. Cloned to ~/tmp/sortlibs for inspection.
