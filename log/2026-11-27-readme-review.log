@@ -1,0 +1,37 @@
+2026-11-27  README review; performance notes moved out of README
+===============================================================
+
+README.md was restructured (inputs, optional arguments, results, usage
+notes, build) and checked against src/ora.f90, the presets and
+test/test.slurm.sh by a separate review agent. Additions: comm is a
+`use mpi` integer handle, global IDs are 1-based, CTest needs 4 ranks,
+how to use the user-preset template, env vars of the Slurm script, and
+the site-specific #SBATCH lines. The old note "separate communicators
+for plans used at the same time" was narrowed: each call completes its
+requests before returning, so plans may share a communicator if every
+rank calls them in the same order; separate communicators are needed
+only for concurrent (threaded) calls.
+
+Decision: the "future work (performance)" section was removed from
+README.md. README is for library users; these are unimplemented
+maintainer ideas, so they are kept here instead.
+
+Measurement (recorded in README on 2026-11-24; job ID and log path were
+not recorded): MPM 3D piping, 28 ranks, about 120k rows and 7.9M
+nonzeros per rank. One ora_numeric call took about 84 ms, under 20% of
+the 0.48 s/step linear-solver setup time.
+
+Candidate improvements, not implemented
+- ora_numeric (per step; each removes only part of the 84 ms, so the
+  gain per step is small):
+  - Move the local-entry additions between posting the sends/receives
+    and MPI_Waitall to hide communication. The addition order is
+    unchanged, so results stay bit-identical.
+  - Skip zero-filling plan%val and assign the first contribution of
+    each slot instead. Bits change only when every contribution to a
+    slot is -0.0 (zero-fill gives +0.0 + -0.0 = +0.0).
+- ora_symbolic (not per step): use insertion sort for short rows when
+  sorting columns. Only matters when the structure is rebuilt often.
+
+Note on log/2026-11-19-initial-extraction.log: "No alternate global
+numbering was added" is superseded by owned_order (commit 23a8ee4).
