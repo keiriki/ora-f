@@ -1,0 +1,86 @@
+2026-11-30  Balancing ownership of shared DOFs (design notes, not implemented)
+=========================================================================
+
+Discussion only; no code changed, nothing built or run. Tracked as O1 in
+docs/TODO.md.
+
+Current rule (src/ora.f90:68-77)
+- Without `owned`, each shared DOF goes to the minimum rank among its
+  sharers. A rank whose peers are all higher owns its whole interface;
+  a rank whose peers are all lower owns none of it. The spread of owned
+  rows across ranks is therefore about one interface size.
+- Line 131 checks the receiver side against this rule
+  ('inconsistent minimum-rank owner').
+
+What ownership changes and what it does not
+- Unchanged: total exchanged volume. A DOF shared by k ranks always has
+  k-1 partial rows sent to its owner, whoever the owner is.
+- Changed: owned rows and nnz per rank (downstream solver load), and the
+  direction of traffic (now mostly higher -> lower rank per pair).
+- Bits change: the owner's own contribution is added first in
+  ora_numeric, so a different owner changes the summation order. The
+  bitwise comparison with MPM_F_solidWater (test/test.slurm.sh) needs the
+  current rule. Any new rule must be opt-in; the default stays
+  minimum-rank.
+
+Not measured yet
+- Owned rows (row_end-row_start+1) and owned nnz per rank, min/mean/max,
+  for the fluid FEM case (28 ranks, ~120k rows per rank). If max/mean is
+  in the low 1.0x range the gain is small. Measure first (TODO section 0).
+
+Option A (recommended): split each pair's interface in half, no extra
+communication
+- The input contract already guarantees that both sides of a pair list
+  the same DOFs in the same order, and that DOFs shared by 3+ ranks
+  register every sharer with every other. So each rank knows the full
+  sharer set of every local DOF, consistently with the other sharers.
+- Steps:
+  1. While building owner(:) in the loop at lines 68-77, count sharers
+     per local DOF.
+  2. For DOFs shared by exactly two ranks: walk each halo segment in
+     order and number only the 2-sharer entries, j = 1..m. Both sides get
+     the same j. j <= m/2 -> lower rank owns, otherwise higher rank
+     (fix the rounding rule so both sides agree).
+  3. DOFs shared by 3+ ranks (edges, corners; few): keep minimum rank.
+  4. The existing meta exchange (tag 10) already detects multiple or
+     missing owners. Replace the check at line 131 with a check against
+     the rule in use.
+- Estimated size: about 20 lines plus an optional argument such as
+  owner_rule = ora_owner_min (default) | ora_owner_split, constants
+  exported like the dedup ones.
+- Result: owned rows per rank ~ interior + about half the interface. The
+  remaining imbalance comes from differing interface sizes.
+- Caveat: whether each half is a compact region depends on the caller's
+  halo order. Do not alternate (odd/even j): row counts balance, but the
+  owned-set boundary becomes jagged, which adds off-rank columns in SpMV
+  and weakens rank-local preconditioners (block Jacobi, ILU). A halo
+  sorted in a spatially coherent order (e.g. original mesh node numbers)
+  gives compact halves. Document this in the README if implemented.
+- Tests: ownership consistency on the 4-rank tests with the new rule;
+  owned-row counts; results equal to the min rule up to summation order
+  (compare with tolerance, not bits).
+
+Option B: target-based shift, one extra neighbour exchange
+- Each rank sends its interior DOF count I to its peers. For a pair
+  (a, b) with m 2-sharer DOFs, give a
+  clamp(m/2 + (I_b - I_a)/2, 0, m), b the rest. Both sides compute the
+  same value, so the result is deterministic. Weights could be nnz
+  instead of rows.
+- Only worth it if option A still leaves a measurable imbalance; with a
+  METIS partition balancing local DOFs the difference should be small.
+
+With AMR / DLB
+- With stable keys and owner input (TODO S9), owner =
+  S[hash(key >> b) mod |S|] over the sorted sharer set S is consistent
+  without communication, including 3+ sharers. Dropping low Morton bits
+  (b) keeps owned regions as compact patches instead of a scattered
+  pattern.
+- Alternatively, the partitioner (DLB) can weight by owned DOFs under
+  the minimum-rank rule. Then the bias is absorbed by the partition and
+  ora-f needs no change.
+
+Next steps (another machine; this system goes into maintenance)
+1. Measure the owned-row and nnz spread with the current rule.
+2. If significant, implement option A behind an optional argument,
+   keeping minimum-rank as default.
+3. Consider option B only if option A leaves a measurable imbalance.
