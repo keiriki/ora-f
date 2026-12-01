@@ -7,21 +7,23 @@ docs/TODO.md.
 Current rule (src/ora.f90:68-77)
 - Without `owned`, each shared DOF goes to the minimum rank among its
   sharers. A rank whose peers are all higher owns its whole interface;
-  a rank whose peers are all lower owns none of it. The spread of owned
-  rows across ranks is therefore about one interface size.
+  a rank whose peers are all lower owns none of it. The spread depends
+  on the number and size of interfaces and on interior row counts.
 - Line 131 checks the receiver side against this rule
   ('inconsistent minimum-rank owner').
 
 What ownership changes and what it does not
-- Unchanged: total exchanged volume. A DOF shared by k ranks always has
-  k-1 partial rows sent to its owner, whoever the owner is.
+- A DOF shared by k ranks always has k-1 partial rows sent to its owner.
+  The number of entries sent is the sum of the partial row lengths
+  minus the owner's partial row length. Symbolic column traffic and
+  numeric value traffic can therefore change, as can the number of
+  messages when a pair starts exchanging rows in both directions.
 - Changed: owned rows and nnz per rank (downstream solver load), and the
   direction of traffic (now mostly higher -> lower rank per pair).
-- Bits change: the owner's own contribution is added first in
-  ora_numeric, so a different owner changes the summation order. The
-  bitwise comparison with MPM_F_solidWater (test/test.slurm.sh) needs the
-  current rule. Any new rule must be opt-in; the default stays
-  minimum-rank.
+- Changing the owner can change both the numbering and the floating-point
+  sum because ora_numeric adds the owner's contribution first. Keep
+  the current rule for the existing MPM_F_solidWater bitwise regression
+  (test/test.slurm.sh).
 
 Not measured yet
 - Owned rows (row_end-row_start+1) and owned nnz per rank, min/mean/max,
@@ -35,21 +37,25 @@ communication
   register every sharer with every other. So each rank knows the full
   sharer set of every local DOF, consistently with the other sharers.
 - Steps:
-  1. While building owner(:) in the loop at lines 68-77, count sharers
-     per local DOF.
+  1. Count sharers per local DOF from the halo segments.
   2. For DOFs shared by exactly two ranks: walk each halo segment in
      order and number only the 2-sharer entries, j = 1..m. Both sides get
      the same j. j <= m/2 -> lower rank owns, otherwise higher rank
      (fix the rounding rule so both sides agree).
   3. DOFs shared by 3+ ranks (edges, corners; few): keep minimum rank.
-  4. The existing meta exchange (tag 10) already detects multiple or
-     missing owners. Replace the check at line 131 with a check against
-     the rule in use.
-- Estimated size: about 20 lines plus an optional argument such as
-  owner_rule = ora_owner_min (default) | ora_owner_split, constants
-  exported like the dedup ones.
-- Result: owned rows per rank ~ interior + about half the interface. The
-  remaining imbalance comes from differing interface sizes.
+  4. Pass the resulting mask as `owned`. The existing meta exchange
+     (tag 10) already detects multiple or missing owners.
+- The existing `owned` mask can express this rule. For MPM-FEM, split
+  the node halo before expanding the mask to multiple components.
+  Its ppOpen-SOL adapter currently constructs and validates a
+  minimum-rank mask and regenerates it on rebuild.
+- Result: each rank keeps its interior rows, about half of each
+  two-rank interface, and the multi-rank rows assigned to it. This does
+  not guarantee a smaller maximum across ranks.
+- Static check using step 1 of the four-rank grid in test/test_ora.f90:
+  splitting by node gives [14,12,12,12] owned rows and
+  [184,172,172,148] structural nonzeros, versus [18,12,12,8] rows and
+  [256,160,160,100] nonzeros with minimum-rank ownership.
 - Caveat: whether each half is a compact region depends on the caller's
   halo order. Do not alternate (odd/even j): row counts balance, but the
   owned-set boundary becomes jagged, which adds off-rank columns in SpMV
@@ -81,6 +87,17 @@ With AMR / DLB
 
 Next steps (another machine; this system goes into maintenance)
 1. Measure the owned-row and nnz spread with the current rule.
-2. If significant, implement option A behind an optional argument,
-   keeping minimum-rank as default.
+2. If significant, trial option A through the existing `owned` argument.
 3. Consider option B only if option A leaves a measurable imbalance.
+
+Implementation
+- Added optional `split_shared` to `ora_symbolic`. It takes the number
+  of components per node and uses the existing owner exchange. All
+  components move together. On odd two-rank interfaces the larger
+  rank gets the extra node. Omitting the argument retains the
+  minimum-rank default. Explicit `owned` and `split_shared` are
+  mutually exclusive.
+- Intel LLVM Debug CTest passed in PBS job 33365.bero on four ranks.
+  Coverage includes both column merge methods, a forced rebuild from
+  minimum-rank ownership, two- and four-rank sharing, empty halo
+  segments, and an odd-sized two-rank interface.

@@ -16,6 +16,8 @@ program test_ora
     call check_grid(MPI_COMM_WORLD,'world',.false.,.false.,method)
     call check_grid(MPI_COMM_WORLD,'empty halo segments',.true.,.false.,method)
     call check_grid(MPI_COMM_WORLD,'node-interleaved owned order',.false.,.true.,method)
+    call check_grid(MPI_COMM_WORLD,'split shared nodes',.false.,.false.,method,split_shared=2)
+    call check_grid(MPI_COMM_WORLD,'split empty halo segments',.true.,.false.,method,split_shared=2)
     call check_empty(MPI_COMM_WORLD,method)
     call check_sum_order(MPI_COMM_WORLD,method)
 
@@ -25,13 +27,15 @@ program test_ora
 
     call MPI_Comm_split(MPI_COMM_WORLD,mod(rank,2),rank,sub,ierr)
     call check_grid(sub,'paired subcommunicator',.false.,.false.,method)
+    call check_grid(sub,'split odd shared nodes',.false.,.false.,method,split_shared=2)
     call MPI_Comm_free(sub,ierr)
   end do
   if (rank == 0) print '(a)', 'PASS ora: exact assembled CRS, values, and local-to-global map'
   call MPI_Finalize(ierr)
 contains
-  subroutine check_grid(comm, label, isolated, node_order, dedup)
+  subroutine check_grid(comm, label, isolated, node_order, dedup, split_shared)
     integer, intent(in) :: comm, dedup
+    integer, optional, intent(in) :: split_shared
     character(*), intent(in) :: label
     logical, intent(in) :: isolated, node_order
     type(ora_plan) :: plan
@@ -81,6 +85,9 @@ contains
       end do
       if (step < 3) then
         call ora_symbolic(plan,rp,ci(:nz),peers(:nb),hp(:nb+1),hl(:nh),comm,dedup=dedup)
+      else if (present(split_shared)) then
+        call ora_symbolic(plan,rp,ci(:nz),peers(:nb),hp(:nb+1),hl(:nh),comm, &
+          force_rebuild=.true.,dedup=dedup,split_shared=split_shared)
       else
         owned = .true.
         do k = 1, nb
@@ -101,7 +108,8 @@ contains
           force_rebuild=.true.,owned_order=ordered,dedup=dedup)
       end if
       call ora_numeric(plan,vals(:nz))
-      call check_reference(comm,plan,ids,rp,ci(:nz),vals(:nz),step == 3,node_order .and. step == 3)
+      call check_reference(comm,plan,ids,rp,ci(:nz),vals(:nz),step == 3 .and. .not. present(split_shared), &
+        node_order .and. step == 3,step == 3 .and. present(split_shared) .and. .not. isolated)
     end do
     if (me == 0) print '(a)', 'PASS '//label//' (initial, numeric refresh, forced rebuild with changed pattern and owners)'
   end subroutine check_grid
@@ -126,11 +134,11 @@ contains
     end do
   end subroutine grid_ids
 
-  subroutine check_reference(comm, plan, ids, rp, ci, vals, max_owner, node_order)
+  subroutine check_reference(comm, plan, ids, rp, ci, vals, max_owner, node_order, split)
     integer, intent(in) :: comm, ids(ndof), rp(ndof+1), ci(:)
     type(ora_plan), intent(in) :: plan
     real(real64), intent(in) :: vals(:)
-    logical, intent(in) :: max_owner, node_order
+    logical, intent(in) :: max_owner, node_order, split
     integer :: me, np, i, j, p, t, r, c, k, offset, n, g, first, last, lid
     integer :: all_ids(ndof,4), owner(max_global), number(max_global), offsets(0:4)
     integer :: triplet(2,max_nz), all_triplets(2,max_nz,4)
@@ -160,6 +168,13 @@ contains
           if (max_owner .or. owner(g) == 0) owner(g) = p
         end do
       end do
+      if (split .and. np == 2) then
+        owner([8,13,33,38]) = 2
+      else if (split) then
+        ! Physical node IDs of the second node on each of the four two-rank interfaces.
+        owner([8,12,15,23]) = [2,3,4,4]
+        owner([8,12,15,23]+25) = [2,3,4,4]
+      end if
       offsets(0) = 0
       n = 0
       do p = 1, np
