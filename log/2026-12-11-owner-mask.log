@@ -1,0 +1,23 @@
+2026-12-11  Compute the ownership mask before symbolic assembly
+=============================================================
+
+API decision
+- Replace ora_symbolic's split_shared argument with the pure
+  ora_owner_mask routine. A rule constant selects the ownership policy
+  and ncomponent describes the layout for ora_owner_split.
+- Keep owned= as the sole override in ora_symbolic. This avoids mutually
+  exclusive options and lets the MPM-FEM ppOpen-SOL adapter derive
+  owned_order and boundary-condition masks before calling ora_symbolic.
+- Use ora_owner_mask for the implicit minimum-rank policy. Verify that
+  owners reported during the symbolic exchange still follow that policy
+  when owned is omitted.
+
+Verification
+- The Intel LLVM Debug build succeeded with -j2. The tests cover
+  bitwise equivalence of explicit and implicit minimum-rank ownership,
+  the three existing split cases, and all documented status codes.
+- The four-rank PBS script is build/test-owner-mask.pbs, based on
+  build/test-split-shared.pbs.
+- Intel LLVM Debug CTest passed in PBS job 37388.bero on four ranks
+  (ora: Passed, 0.71 s). qsub from the sandboxed Codex session could
+  not reach trqauthd, so the job was submitted from the main session.

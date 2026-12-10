@@ -6,8 +6,10 @@ module ora
   implicit none
   private
   public :: ora_plan, ora_symbolic, ora_numeric, ora_dedup_hash, ora_dedup_sort
+  public :: ora_owner_mask, ora_owner_min_rank, ora_owner_split
   ! Row column merge in ora_symbolic: hash table, or sort plus binary search.
   integer, parameter :: ora_dedup_hash=1, ora_dedup_sort=2
+  integer, parameter :: ora_owner_min_rank=1, ora_owner_split=2
 
   type :: ora_plan
     private
@@ -21,19 +23,118 @@ module ora
     real(real64), allocatable :: send_values(:), recv_values(:)
   end type ora_plan
 contains
+  pure subroutine ora_owner_mask(peers, halo_ptr, halo_lid, rank, owned, rule, ncomponent, info)
+    integer, intent(in) :: peers(:), halo_ptr(:), halo_lid(:), rank
+    logical, intent(out) :: owned(:)
+    integer, optional, intent(in) :: rule, ncomponent
+    integer, optional, intent(out) :: info
+    integer, allocatable :: sharers(:)
+    integer :: method, nc, n, nnode, i, j, lo, last, length, component, first_lid, node, half
+
+    method = ora_owner_min_rank
+    if (present(rule)) method = rule
+    if (method /= ora_owner_min_rank .and. method /= ora_owner_split) then
+      call owner_mask_error(info,1,'unknown ownership rule')
+      return
+    end if
+    if (size(halo_ptr) /= size(peers)+1 .or. .not. valid_ptr(halo_ptr,size(halo_lid))) then
+      call owner_mask_error(info,8,'invalid halo_ptr')
+      return
+    end if
+    n = size(owned)
+    if (any(halo_lid < 1 .or. halo_lid > n)) then
+      call owner_mask_error(info,7,'halo DOF out of range')
+      return
+    end if
+
+    owned = .true.
+    do i = 1, size(peers)
+      if (peers(i) >= rank) cycle
+      do j = halo_ptr(i), halo_ptr(i+1)-1
+        owned(halo_lid(j)) = .false.
+      end do
+    end do
+    if (present(info)) info = 0
+    if (method == ora_owner_min_rank) return
+
+    nc = 1
+    if (present(ncomponent)) nc = ncomponent
+    if (nc < 1) then
+      call owner_mask_error(info,2,'ncomponent must be positive')
+      return
+    end if
+    if (mod(n,nc) /= 0) then
+      call owner_mask_error(info,3,'local row count is not divisible by ncomponent')
+      return
+    end if
+    nnode = n/nc
+    allocate(sharers(nnode),source=0)
+    do i = 1, size(peers)
+      lo = halo_ptr(i)
+      length = halo_ptr(i+1)-lo
+      if (mod(length,nc) /= 0) then
+        call owner_mask_error(info,4,'halo size is not divisible by ncomponent')
+        return
+      end if
+      length = length/nc
+      if (length == 0) cycle
+      last = lo+length-1
+      do component = 0, nc-1
+        first_lid = component*nnode
+        if (any(halo_lid(lo+component*length:last+component*length) <= first_lid .or. &
+          halo_lid(lo+component*length:last+component*length) > first_lid+nnode)) then
+          call owner_mask_error(info,5,'split ownership requires component-major halo ordering')
+          return
+        end if
+        if (any(halo_lid(lo+component*length:last+component*length) /= halo_lid(lo:last)+first_lid)) then
+          call owner_mask_error(info,6,'split ownership requires matching node order in each halo component')
+          return
+        end if
+      end do
+      do j = lo, last
+        node = halo_lid(j)
+        sharers(node) = sharers(node)+1
+      end do
+    end do
+    do i = 1, size(peers)
+      lo = halo_ptr(i)
+      last = lo+(halo_ptr(i+1)-lo)/nc-1
+      half = count(sharers(halo_lid(lo:last)) == 1)/2
+      do j = lo, last
+        node = halo_lid(j)
+        if (sharers(node) /= 1) cycle
+        if (half > 0) then
+          half = half-1
+        else
+          owned(node:n:nnode) = rank > peers(i)
+        end if
+      end do
+    end do
+  end subroutine ora_owner_mask
+
+  pure subroutine owner_mask_error(info, code, message)
+    integer, optional, intent(out) :: info
+    integer, intent(in) :: code
+    character(*), intent(in) :: message
+
+    if (.not. present(info)) error stop 'ora_owner_mask: '//message
+    info = code
+  end subroutine owner_mask_error
+
   subroutine ora_symbolic(plan, row_ptr, col_idx, peers, halo_ptr, halo_lid, comm, owned, force_rebuild, owned_order, &
-    dedup, split_shared)
+    dedup)
     type(ora_plan), intent(inout) :: plan
     integer, intent(in) :: row_ptr(:), col_idx(:), peers(:), halo_ptr(:), halo_lid(:), comm
     logical, optional, intent(in) :: owned(:), force_rebuild
-    integer, optional, intent(in) :: owned_order(:), dedup, split_shared
+    integer, optional, intent(in) :: owned_order(:), dedup
     integer(int64), allocatable, asynchronous :: send_meta(:), recv_meta(:), send_cols(:), recv_cols(:)
     integer(int64), allocatable :: keys(:), columns(:)
     integer, allocatable :: owner(:), seen(:), owned_rows(:), recv_row_ptr(:), fill_pos(:), recv_order(:)
     integer, allocatable :: meta_ptr(:), row_counts(:), touched(:), slot_of(:)
     integer :: rank, nproc, ierr, n, nb, i, j, k, lid, peer, count_owned, row, pos, m, pass, nunique
-    integer :: last, idx, slot, width
+    integer :: last, idx, slot, width, info
     integer(int64) :: local_count, candidates
+    logical, allocatable :: default_owned(:)
     logical :: rebuild, inter, use_hash
 
     rebuild = .false.
@@ -65,23 +166,23 @@ contains
     if (any(peers < 0 .or. peers >= nproc .or. peers == rank)) call fail(comm, 'invalid halo rank')
 
     allocate(seen(n),source=0)
-    allocate(owner(n),source=rank)
     do i = 1, nb
       if (any(peers(:i-1) == peers(i))) call fail(comm, 'duplicate halo rank')
       do j = halo_ptr(i), halo_ptr(i+1)-1
         lid = halo_lid(j)
         if (seen(lid) == i) call fail(comm, 'duplicate DOF within a halo segment')
         seen(lid) = i
-        owner(lid) = min(owner(lid),peers(i))
       end do
     end do
     if (present(owned)) then
       if (size(owned) /= n) call fail(comm, 'invalid owned mask length')
       owner = merge(rank,-1,owned)
-    end if
-    if (present(split_shared)) then
-      if (present(owned)) call fail(comm, 'owned and split_shared are mutually exclusive')
-      call split_shared_rows(split_shared)
+    else
+      allocate(default_owned(n))
+      call ora_owner_mask(peers,halo_ptr,halo_lid,rank,default_owned,rule=ora_owner_min_rank,info=info)
+      if (info /= 0) call fail(comm, 'invalid halo for default ownership')
+      owner = merge(rank,-1,default_owned)
+      deallocate(default_owned)
     end if
 
     plan = ora_plan()
@@ -132,7 +233,6 @@ contains
         lid = halo_lid(j)
         if (recv_meta(2*j-1) == 0_int64) cycle
         if (seen(lid) /= 0 .or. owner(lid) == rank) call fail(comm, 'multiple owners for a shared DOF')
-        if (.not. present(owned) .and. owner(lid) /= peers(i)) call fail(comm, 'inconsistent inferred owner')
         seen(lid) = 1
         owner(lid) = peers(i)
         plan%local_to_global(lid) = recv_meta(2*j-1)
@@ -150,6 +250,8 @@ contains
       plan%recv_ptr(i+1) = plan%recv_ptr(i)
       do j = halo_ptr(i), halo_ptr(i+1)-1
         lid = halo_lid(j)
+        ! The default owner claimed in the exchange must be no greater than any sharer.
+        if (.not. present(owned) .and. owner(lid) > peer) call fail(comm, 'inconsistent inferred owner')
         if (owner(lid) == peer) then
           call add_count(plan%send_ptr(i+1),row_ptr(lid+1)-row_ptr(lid))
         else if (owner(lid) == rank) then
@@ -278,48 +380,6 @@ contains
     allocate(plan%send_values(size(plan%send_nz)),plan%recv_values(size(plan%recv_slot)))
     plan%comm = comm
   contains
-    subroutine split_shared_rows(ncomponent)
-      integer, intent(in) :: ncomponent
-      integer, allocatable :: sharers(:)
-      integer :: nnode, r, lo, last, length, component, j, node, half
-
-      if (ncomponent < 1) call fail(comm, 'split_shared must be positive')
-      if (mod(n,ncomponent) /= 0) call fail(comm, 'local row count is not divisible by split_shared')
-      nnode = n/ncomponent
-      allocate(sharers(nnode),source=0)
-      do r = 1, nb
-        lo = halo_ptr(r)
-        length = halo_ptr(r+1)-lo
-        if (mod(length,ncomponent) /= 0) call fail(comm, 'halo size is not divisible by split_shared')
-        length = length/ncomponent
-        if (length == 0) cycle
-        last = lo+length-1
-        if (any(halo_lid(lo:last) > nnode)) call fail(comm, 'split_shared requires component-major halo ordering')
-        do component = 1, ncomponent-1
-          if (any(halo_lid(lo+component*length:last+component*length) /= halo_lid(lo:last)+component*nnode)) &
-            call fail(comm, 'split_shared requires matching node order in each halo component')
-        end do
-        do j = lo, last
-          node = halo_lid(j)
-          sharers(node) = sharers(node)+1
-        end do
-      end do
-      do r = 1, nb
-        lo = halo_ptr(r)
-        last = lo+(halo_ptr(r+1)-lo)/ncomponent-1
-        half = count(sharers(halo_lid(lo:last)) == 1)/2
-        do j = lo, last
-          node = halo_lid(j)
-          if (sharers(node) /= 1) cycle
-          if (half > 0) then
-            half = half-1
-          else
-            owner(node:n:nnode) = max(rank,peers(r))
-          end if
-        end do
-      end do
-    end subroutine split_shared_rows
-
     subroutine add_count(total, extra)
       integer, intent(inout) :: total
       integer, intent(in) :: extra
@@ -415,7 +475,7 @@ contains
     end do
   end subroutine ora_numeric
 
-  logical function valid_ptr(ptr, n)
+  pure logical function valid_ptr(ptr, n)
     integer, intent(in) :: ptr(:), n
     integer :: k
 

@@ -10,14 +10,15 @@ program test_ora
   call MPI_Comm_rank(MPI_COMM_WORLD,rank,ierr)
   call MPI_Comm_size(MPI_COMM_WORLD,nproc,ierr)
   call require(nproc == 4,MPI_COMM_WORLD,'needs four ranks')
+  if (rank == 0) call check_owner_mask_info(MPI_COMM_WORLD)
 
   do method = ora_dedup_hash, ora_dedup_sort
     if (rank == 0) print '(a)', 'dedup = '//trim(merge('hash','sort',method == ora_dedup_hash))
     call check_grid(MPI_COMM_WORLD,'world',.false.,.false.,method)
     call check_grid(MPI_COMM_WORLD,'empty halo segments',.true.,.false.,method)
     call check_grid(MPI_COMM_WORLD,'node-interleaved owned order',.false.,.true.,method)
-    call check_grid(MPI_COMM_WORLD,'split shared nodes',.false.,.false.,method,split_shared=2)
-    call check_grid(MPI_COMM_WORLD,'split empty halo segments',.true.,.false.,method,split_shared=2)
+    call check_grid(MPI_COMM_WORLD,'split shared nodes',.false.,.false.,method,split=.true.)
+    call check_grid(MPI_COMM_WORLD,'split empty halo segments',.true.,.false.,method,split=.true.)
     call check_empty(MPI_COMM_WORLD,method)
     call check_sum_order(MPI_COMM_WORLD,method)
 
@@ -27,28 +28,30 @@ program test_ora
 
     call MPI_Comm_split(MPI_COMM_WORLD,mod(rank,2),rank,sub,ierr)
     call check_grid(sub,'paired subcommunicator',.false.,.false.,method)
-    call check_grid(sub,'split odd shared nodes',.false.,.false.,method,split_shared=2)
+    call check_grid(sub,'split odd shared nodes',.false.,.false.,method,split=.true.)
     call MPI_Comm_free(sub,ierr)
   end do
   if (rank == 0) print '(a)', 'PASS ora: exact assembled CRS, values, and local-to-global map'
   call MPI_Finalize(ierr)
 contains
-  subroutine check_grid(comm, label, isolated, node_order, dedup, split_shared)
+  subroutine check_grid(comm, label, isolated, node_order, dedup, split)
     integer, intent(in) :: comm, dedup
-    integer, optional, intent(in) :: split_shared
+    logical, optional, intent(in) :: split
     character(*), intent(in) :: label
     logical, intent(in) :: isolated, node_order
-    type(ora_plan) :: plan
+    type(ora_plan) :: plan, explicit_plan
     integer :: me, np, peer, i, j, k, nz, nh, nb, step
     integer :: ids(ndof), remote(ndof), peers(3), hp(4), hl(3*ndof), rp(ndof+1), ci(max_nz)
     integer :: xy(2,ndof), remote_xy(2,ndof)
     real(real64) :: vals(max_nz)
-    logical :: owned(ndof)
+    logical :: owned(ndof), split_owners
     integer, allocatable :: ordered(:)
 
     call MPI_Comm_rank(comm,me,ierr)
     call MPI_Comm_size(comm,np,ierr)
     call grid_ids(me,isolated,ids,xy)
+    split_owners = .false.
+    if (present(split)) split_owners = split
     nh = 0
     nb = 0
     hp(1) = 1
@@ -85,9 +88,10 @@ contains
       end do
       if (step < 3) then
         call ora_symbolic(plan,rp,ci(:nz),peers(:nb),hp(:nb+1),hl(:nh),comm,dedup=dedup)
-      else if (present(split_shared)) then
+      else if (split_owners) then
+        call ora_owner_mask(peers(:nb),hp(:nb+1),hl(:nh),me,owned,rule=ora_owner_split,ncomponent=2)
         call ora_symbolic(plan,rp,ci(:nz),peers(:nb),hp(:nb+1),hl(:nh),comm, &
-          force_rebuild=.true.,dedup=dedup,split_shared=split_shared)
+          owned=owned,force_rebuild=.true.,dedup=dedup)
       else
         owned = .true.
         do k = 1, nb
@@ -108,11 +112,54 @@ contains
           force_rebuild=.true.,owned_order=ordered,dedup=dedup)
       end if
       call ora_numeric(plan,vals(:nz))
-      call check_reference(comm,plan,ids,rp,ci(:nz),vals(:nz),step == 3 .and. .not. present(split_shared), &
-        node_order .and. step == 3,step == 3 .and. present(split_shared) .and. .not. isolated)
+      if (step == 1) then
+        call ora_owner_mask(peers(:nb),hp(:nb+1),hl(:nh),me,owned,rule=ora_owner_min_rank)
+        call ora_symbolic(explicit_plan,rp,ci(:nz),peers(:nb),hp(:nb+1),hl(:nh),comm,owned=owned,dedup=dedup)
+        call ora_numeric(explicit_plan,vals(:nz))
+        call require(plan%offset == explicit_plan%offset .and. plan%row_start == explicit_plan%row_start .and. &
+          plan%row_end == explicit_plan%row_end,comm,'explicit min-rank row range')
+        call require(all(plan%local_to_global == explicit_plan%local_to_global),comm,'explicit min-rank local-to-global map')
+        call require(all(plan%row_ptr == explicit_plan%row_ptr),comm,'explicit min-rank row_ptr')
+        call require(size(plan%col_ind) == size(explicit_plan%col_ind),comm,'explicit min-rank nonzero count')
+        call require(all(plan%col_ind == explicit_plan%col_ind),comm,'explicit min-rank global columns')
+        call require(all(transfer(plan%val,0_int64,size(plan%val)) == &
+          transfer(explicit_plan%val,0_int64,size(explicit_plan%val))),comm,'explicit min-rank value bits')
+      end if
+      call check_reference(comm,plan,ids,rp,ci(:nz),vals(:nz),step == 3 .and. .not. split_owners, &
+        node_order .and. step == 3,step == 3 .and. split_owners .and. .not. isolated)
     end do
     if (me == 0) print '(a)', 'PASS '//label//' (initial, numeric refresh, forced rebuild with changed pattern and owners)'
   end subroutine check_grid
+
+  subroutine check_owner_mask_info(comm)
+    integer, intent(in) :: comm
+    integer :: info
+    logical :: owned(4)
+
+    call ora_owner_mask([0],[1,3],[1,2],1,owned,ncomponent=0,info=info)
+    call require(info == 0 .and. all(owned .eqv. [.false.,.false.,.true.,.true.]),comm,'default owner mask')
+    call ora_owner_mask([0],[1,3],[1,2],1,owned,rule=ora_owner_split,info=info)
+    call require(info == 0 .and. all(owned .eqv. [.false.,.true.,.true.,.true.]),comm,'scalar split owner mask')
+    call ora_owner_mask([0],[1,3],[1,2],1,owned,rule=-1,info=info)
+    call require(info == 1,comm,'unknown owner rule')
+    call ora_owner_mask([0],[1,3],[1,2],1,owned,rule=ora_owner_split,ncomponent=0,info=info)
+    call require(info == 2,comm,'invalid ncomponent')
+    call ora_owner_mask([0],[1,3],[1,2],1,owned(:3),rule=ora_owner_split,ncomponent=2,info=info)
+    call require(info == 3,comm,'indivisible local rows')
+    call ora_owner_mask([0],[1,2],[1],1,owned,rule=ora_owner_split,ncomponent=2,info=info)
+    call require(info == 4,comm,'indivisible halo segment')
+    call ora_owner_mask([0],[1,5],[1,3,2,4],1,owned,rule=ora_owner_split,ncomponent=2,info=info)
+    call require(info == 5,comm,'halo is not component-major')
+    call ora_owner_mask([0],[1,5],[1,2,4,3],1,owned,rule=ora_owner_split,ncomponent=2,info=info)
+    call require(info == 6,comm,'mismatched node order across halo components')
+    call ora_owner_mask([0],[1,3],[1,5],1,owned,info=info)
+    call require(info == 7,comm,'halo lid out of range')
+    call ora_owner_mask([0],[1],[1,2],1,owned,info=info)
+    call require(info == 8,comm,'invalid halo_ptr size')
+    call ora_owner_mask([0],[1,2],[1,2],1,owned,info=info)
+    call require(info == 8,comm,'invalid halo_ptr endpoint')
+    print '(a)', 'PASS owner mask status codes and scalar defaults'
+  end subroutine check_owner_mask_info
 
   subroutine grid_ids(me, isolated, ids, xy)
     integer, intent(in) :: me
