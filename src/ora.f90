@@ -17,6 +17,7 @@ module ora
     integer(int64), allocatable, public :: local_to_global(:), col_ind(:)
     integer, allocatable, public :: row_ptr(:)
     real(real64), allocatable, public :: val(:)
+    logical, public :: blocked=.false. ! built on the node graph (ncomponent)
     integer :: comm=MPI_COMM_NULL
     integer, allocatable :: peers(:), send_ptr(:), recv_ptr(:), requests(:)
     integer, allocatable :: send_nz(:), own_ranges(:,:), local_slot(:), recv_slot(:)
@@ -121,19 +122,19 @@ contains
     info = code
   end subroutine owner_mask_error
 
-  subroutine ora_symbolic(plan, row_ptr, col_idx, peers, halo_ptr, halo_lid, comm, owned, force_rebuild, owned_order, &
-    dedup)
+  recursive subroutine ora_symbolic(plan, row_ptr, col_idx, peers, halo_ptr, halo_lid, comm, owned, force_rebuild, &
+    owned_order, dedup, ncomponent)
     type(ora_plan), intent(inout) :: plan
     integer, intent(in) :: row_ptr(:), col_idx(:), peers(:), halo_ptr(:), halo_lid(:), comm
     logical, optional, intent(in) :: owned(:), force_rebuild
-    integer, optional, intent(in) :: owned_order(:), dedup
+    integer, optional, intent(in) :: owned_order(:), dedup, ncomponent
     integer(int64), allocatable, asynchronous :: send_meta(:), recv_meta(:), send_cols(:), recv_cols(:)
     integer(int64), allocatable :: keys(:), columns(:)
     integer, allocatable :: owner(:), seen(:), owned_rows(:), recv_row_ptr(:), fill_pos(:), recv_order(:)
     integer, allocatable :: meta_ptr(:), row_counts(:), touched(:), slot_of(:)
     integer :: rank, nproc, ierr, n, nb, i, j, k, lid, peer, count_owned, row, pos, m, pass, nunique
     integer :: last, idx, slot, width, info
-    integer(int64) :: local_count, candidates
+    integer(int64) :: local_count, candidates, key, previous
     logical, allocatable :: default_owned(:)
     logical :: rebuild, inter, use_hash
 
@@ -186,6 +187,14 @@ contains
     end if
 
     plan = ora_plan()
+    if (present(ncomponent)) then
+      if (ncomponent < 1) call fail(comm, 'ncomponent must be positive')
+      if (ncomponent > 1) then
+        call block_symbolic(plan,row_ptr,col_idx,peers,halo_ptr,halo_lid,comm,owner == rank,ncomponent, &
+          owned,owned_order,dedup)
+        if (plan%blocked) return
+      end if
+    end if
     plan%peers = peers
     allocate(plan%requests(2*nb))
     count_owned = count(owner == rank)
@@ -314,6 +323,29 @@ contains
     do pass = 1, 2
       do row = 1, count_owned
         lid = owned_rows(row)
+        ! Without received columns, an already ascending row needs no merge.
+        if (recv_row_ptr(row) == recv_row_ptr(row+1)) then
+          previous = 0_int64
+          do j = row_ptr(lid), row_ptr(lid+1)-1
+            key = plan%local_to_global(col_idx(j))
+            if (key <= previous) exit
+            previous = key
+          end do
+          if (j == row_ptr(lid+1)) then
+            if (pass == 1) then
+              last = plan%row_ptr(row)
+              call add_count(last,row_ptr(lid+1)-row_ptr(lid))
+              plan%row_ptr(row+1) = last
+            else
+              pos = plan%row_ptr(row)-row_ptr(lid)
+              do j = row_ptr(lid), row_ptr(lid+1)-1
+                plan%col_ind(pos+j) = plan%local_to_global(col_idx(j))
+                plan%local_slot(j) = pos+j
+              end do
+            end if
+            cycle
+          end if
+        end if
         nunique = 0
         if (use_hash) then
           do j = row_ptr(lid), row_ptr(lid+1)-1
@@ -431,6 +463,230 @@ contains
       end do
     end subroutine exchange_ids
   end subroutine ora_symbolic
+
+  ! Symbolic phase on the node graph, expanded to the plan the general path would build. Input is already
+  ! validated. Collective; leaves plan%blocked false on every rank if any rank does not have the block form.
+  recursive subroutine block_symbolic(plan, row_ptr, col_idx, peers, halo_ptr, halo_lid, comm, mine, nc, owned, &
+    owned_order, dedup)
+    type(ora_plan), intent(inout) :: plan
+    integer, intent(in) :: row_ptr(:), col_idx(:), peers(:), halo_ptr(:), halo_lid(:), comm, nc
+    logical, intent(in) :: mine(:)
+    logical, optional, intent(in) :: owned(:)
+    integer, optional, intent(in) :: owned_order(:), dedup
+    type(ora_plan) :: nodes
+    integer, allocatable :: node_ptr(:), node_col(:), node_halo_ptr(:), node_halo(:), node_order(:)
+    integer, allocatable :: slot_row(:), sent_at(:)
+    logical, allocatable :: node_owned(:)
+    logical :: ok, coupled(nc,nc)
+    integer :: votes(1+2*nc*nc), width(nc), before(nc), place(nc,nc), comps(nc,nc), cursor(nc)
+    integer :: n, nnode, nrow, total, length, i, j, k, c, d, m, r, lo, row, pos, first, slot, ierr
+
+    n = size(mine)
+    nnode = n/nc
+    coupled = .false.
+    ok = mod(n,nc) == 0
+    if (ok) ok = node_layout()
+    if (ok) call split_blocks(row_ptr,col_idx,nc,node_ptr,node_col,coupled,ok)
+    ! A rank without entries accepts any coupling table: both of its votes are 1.
+    votes(1) = merge(1,0,ok)
+    votes(2:1+nc*nc) = merge(1,0,reshape(coupled,[nc*nc]) .or. size(col_idx) == 0)
+    votes(2+nc*nc:) = merge(1,0,.not. reshape(coupled,[nc*nc]) .or. size(col_idx) == 0)
+    call MPI_Allreduce(MPI_IN_PLACE,votes,size(votes),MPI_INTEGER,MPI_MIN,comm,ierr)
+    if (ierr /= MPI_SUCCESS) call fail(comm, 'block structure check failed')
+    if (votes(1) == 0 .or. any(votes(2:1+nc*nc)+votes(2+nc*nc:) == 0)) return
+    coupled = reshape(votes(2:1+nc*nc) == 1,[nc,nc])
+
+    call ora_symbolic(nodes,node_ptr,node_col,peers,node_halo_ptr,node_halo,comm,owned=node_owned, &
+      owned_order=node_order,dedup=dedup)
+
+    total = 0
+    do c = 1, nc
+      before(c) = total
+      width(c) = 0
+      do d = 1, nc
+        if (.not. coupled(c,d)) cycle
+        width(c) = width(c)+1
+        comps(width(c),c) = d
+        place(c,d) = width(c)
+      end do
+      total = total+width(c)
+    end do
+    if (int(total,int64)*max(size(nodes%col_ind),size(nodes%send_nz),size(nodes%recv_slot)) >= huge(0)) &
+      call fail(comm, 'symbolic plan exceeds local index range')
+
+    nrow = size(nodes%row_ptr)-1
+    plan%offset = nc*nodes%offset
+    plan%row_start = plan%offset+1
+    plan%row_end = plan%offset+int(nc,int64)*nrow
+    plan%peers = peers
+    plan%send_ptr = total*(nodes%send_ptr-1)+1
+    plan%recv_ptr = total*(nodes%recv_ptr-1)+1
+    allocate(plan%requests(2*size(peers)),plan%local_to_global(n),plan%own_ranges(2,nc*nrow))
+    allocate(plan%row_ptr(nc*nrow+1),plan%col_ind(total*size(nodes%col_ind)),plan%local_slot(size(col_idx)))
+    allocate(plan%send_nz(total*size(nodes%send_nz)),plan%recv_slot(total*size(nodes%recv_slot)))
+    allocate(slot_row(size(nodes%col_ind)),sent_at(size(node_col)))
+
+    ! Columns of a row: neighbor nodes ascending, then the coupled components of each.
+    do r = 1, nrow
+      slot_row(nodes%row_ptr(r):nodes%row_ptr(r+1)-1) = r
+      length = nodes%row_ptr(r+1)-nodes%row_ptr(r)
+      do c = 1, nc
+        pos = total*(nodes%row_ptr(r)-1)+before(c)*length
+        plan%row_ptr(nc*(r-1)+c) = pos+1
+        do k = nodes%row_ptr(r), nodes%row_ptr(r+1)-1
+          do d = 1, width(c)
+            pos = pos+1
+            plan%col_ind(pos) = nc*(nodes%col_ind(k)-1)+comps(d,c)
+          end do
+        end do
+      end do
+    end do
+    plan%row_ptr(nc*nrow+1) = total*size(nodes%col_ind)+1
+
+    ! Each node entry travels as its coupled values in (row component, column component) order.
+    do j = 1, size(nodes%send_nz)
+      sent_at(nodes%send_nz(j)) = total*(j-1)
+    end do
+    do i = 1, nnode
+      r = 0
+      if (mine(i)) r = int(nodes%local_to_global(i)-nodes%offset)
+      do c = 1, nc
+        row = i+(c-1)*nnode
+        plan%local_to_global(row) = nc*(nodes%local_to_global(i)-1)+c
+        cursor = node_ptr(i)-1
+        if (r > 0) then
+          plan%own_ranges(:,nc*(r-1)+c) = [row_ptr(row),row_ptr(row+1)-1]
+          pos = plan%row_ptr(nc*(r-1)+c)-1
+          first = nodes%row_ptr(r)
+          do j = row_ptr(row), row_ptr(row+1)-1
+            d = (col_idx(j)-1)/nnode+1
+            cursor(d) = cursor(d)+1
+            plan%local_slot(j) = pos+(nodes%local_slot(cursor(d))-first)*width(c)+place(c,d)
+          end do
+        else
+          do j = row_ptr(row), row_ptr(row+1)-1
+            d = (col_idx(j)-1)/nnode+1
+            cursor(d) = cursor(d)+1
+            plan%send_nz(sent_at(cursor(d))+before(c)+place(c,d)) = j
+          end do
+        end if
+      end do
+    end do
+    m = 0
+    do j = 1, size(nodes%recv_slot)
+      slot = nodes%recv_slot(j)
+      r = slot_row(slot)
+      do c = 1, nc
+        pos = plan%row_ptr(nc*(r-1)+c)-1+(slot-nodes%row_ptr(r))*width(c)
+        do d = 1, width(c)
+          m = m+1
+          plan%recv_slot(m) = pos+d
+        end do
+      end do
+    end do
+
+    allocate(plan%val(size(plan%col_ind)),source=0.0_real64)
+    allocate(plan%send_values(size(plan%send_nz)),plan%recv_values(size(plan%recv_slot)))
+    plan%blocked = .true.
+    plan%comm = comm
+  contains
+    ! Reduce halo, ownership and row order to nodes; false unless every node moves as a whole.
+    logical function node_layout()
+      node_layout = .false.
+      if (any(mod(halo_ptr-1,nc) /= 0)) return
+      node_halo_ptr = (halo_ptr-1)/nc+1
+      allocate(node_halo(size(halo_lid)/nc))
+      do i = 1, size(peers)
+        lo = halo_ptr(i)
+        length = (halo_ptr(i+1)-lo)/nc
+        if (any(halo_lid(lo:lo+length-1) > nnode)) return
+        do c = 1, nc-1
+          if (any(halo_lid(lo+c*length:lo+(c+1)*length-1) /= halo_lid(lo:lo+length-1)+c*nnode)) return
+        end do
+        node_halo(node_halo_ptr(i):node_halo_ptr(i+1)-1) = halo_lid(lo:lo+length-1)
+      end do
+      do c = 1, nc-1
+        if (any(mine(c*nnode+1:(c+1)*nnode) .neqv. mine(:nnode))) return
+      end do
+      if (present(owned)) node_owned = mine(:nnode)
+      nrow = count(mine(:nnode))
+      if (present(owned_order)) then
+        if (size(owned_order) /= nc*nrow) return
+        node_order = owned_order(1::nc)
+        if (any(node_order < 1 .or. node_order > nnode)) return
+        do c = 1, nc-1
+          if (any(owned_order(c+1::nc) /= node_order+c*nnode)) return
+        end do
+      else if (nrow > 0) then
+        return ! component-major global numbering
+      end if
+      node_layout = .true.
+    end function node_layout
+  end subroutine block_symbolic
+
+  ! Factor a component-major CRS into one node graph and one coupling table. Within a row, the entries of
+  ! every coupled component must list the same nodes in the same order.
+  pure subroutine split_blocks(row_ptr, col_idx, nc, node_ptr, node_col, coupled, ok)
+    integer, intent(in) :: row_ptr(:), col_idx(:), nc
+    integer, allocatable, intent(out) :: node_ptr(:), node_col(:)
+    logical, intent(out) :: coupled(nc,nc), ok
+    integer :: width(nc), cursor(nc), nnode, i, j, c, d, row, first, length, lead, lead_col, node
+
+    ok = .false.
+    coupled = .false.
+    nnode = (size(row_ptr)-1)/nc
+    allocate(node_ptr(nnode+1),source=1)
+    if (size(col_idx) == 0) then
+      allocate(node_col(0))
+      ok = .true.
+      return
+    end if
+    do i = 1, nnode
+      do c = 1, nc
+        row = i+(c-1)*nnode
+        do j = row_ptr(row), row_ptr(row+1)-1
+          coupled(c,(col_idx(j)-1)/nnode+1) = .true.
+        end do
+      end do
+      if (any(coupled)) exit
+    end do
+    width = count(coupled,dim=2)
+    if (mod(size(col_idx),sum(width)) /= 0) return
+    allocate(node_col(size(col_idx)/sum(width)))
+    lead = findloc(width > 0,.true.,dim=1)
+    lead_col = findloc(coupled(lead,:),.true.,dim=1)
+
+    do i = 1, nnode
+      first = node_ptr(i)
+      row = i+(lead-1)*nnode
+      length = (row_ptr(row+1)-row_ptr(row))/width(lead)
+      do c = 1, nc
+        row = i+(c-1)*nnode
+        if (row_ptr(row+1)-row_ptr(row) /= width(c)*length) return
+      end do
+      node_ptr(i+1) = first+length
+      row = i+(lead-1)*nnode
+      node = first
+      do j = row_ptr(row), row_ptr(row+1)-1
+        if ((col_idx(j)-1)/nnode+1 /= lead_col) cycle
+        if (node == first+length) return
+        node_col(node) = col_idx(j)-(lead_col-1)*nnode
+        node = node+1
+      end do
+      if (node /= first+length) return
+      do c = 1, nc
+        row = i+(c-1)*nnode
+        cursor = first
+        do j = row_ptr(row), row_ptr(row+1)-1
+          d = (col_idx(j)-1)/nnode+1
+          if (.not. coupled(c,d) .or. cursor(d) == first+length) return
+          if (node_col(cursor(d)) /= col_idx(j)-(d-1)*nnode) return
+          cursor(d) = cursor(d)+1
+        end do
+      end do
+    end do
+    ok = .true.
+  end subroutine split_blocks
 
   subroutine ora_numeric(plan, values)
     type(ora_plan), asynchronous, intent(inout) :: plan

@@ -21,6 +21,7 @@ program test_ora
     call check_grid(MPI_COMM_WORLD,'split empty halo segments',.true.,.false.,method,split=.true.)
     call check_empty(MPI_COMM_WORLD,method)
     call check_sum_order(MPI_COMM_WORLD,method)
+    call check_blocks(MPI_COMM_WORLD,method)
 
     call MPI_Comm_split(MPI_COMM_WORLD,0,-rank,rev,ierr)
     call check_grid(rev,'reversed ranks',.false.,.false.,method)
@@ -29,6 +30,7 @@ program test_ora
     call MPI_Comm_split(MPI_COMM_WORLD,mod(rank,2),rank,sub,ierr)
     call check_grid(sub,'paired subcommunicator',.false.,.false.,method)
     call check_grid(sub,'split odd shared nodes',.false.,.false.,method,split=.true.)
+    call check_blocks(sub,method)
     call MPI_Comm_free(sub,ierr)
   end do
   if (rank == 0) print '(a)', 'PASS ora: exact assembled CRS, values, and local-to-global map'
@@ -72,13 +74,15 @@ contains
       nz = 0
       rp(1) = 1
       do i = 1, ndof
-        do j = ndof, 1, -1
+        do k = 1, ndof
+          ! Ascending rows without duplicates in step 3 take the no-merge path.
+          j = merge(k,ndof+1-k,step == 3)
           if (any(abs(xy(:,i)-xy(:,j)) > 1)) cycle
           if (step == 3 .and. i /= j .and. mod(i+j,2) == 0) cycle
           nz = nz + 1
           ci(nz) = j
           vals(nz) = real(step*(me+1)+i-j,real64)
-          if (i /= j) cycle
+          if (i /= j .or. step == 3) cycle
           ! Duplicate local entries and retain structural zeros in the reference.
           nz = nz + 1
           ci(nz) = j
@@ -130,6 +134,109 @@ contains
     end do
     if (me == 0) print '(a)', 'PASS '//label//' (initial, numeric refresh, forced rebuild with changed pattern and owners)'
   end subroutine check_grid
+
+  ! ncomponent must give the plan of the general path bit for bit, or fall back to it on every rank.
+  subroutine check_blocks(comm, dedup)
+    integer, intent(in) :: comm, dedup
+    integer, parameter :: nc=4, nnode=9, n=nc*nnode
+    character(*), parameter :: labels(9) = [character(40) :: 'component-ordered rows','node-ordered rows', &
+      'duplicate and descending entries','split owners','one rank without entries','component-major numbering', &
+      'one rank with another coupling','one row with a missing entry','one row in another node order']
+    type(ora_plan) :: general, block
+    logical :: coupled(nc,nc), owned(n), expected
+    integer :: variant, me, np, peer, nb, nh, nz, i, j, k, c, d, t, outer, inner, length
+    integer :: ids(18), xy(2,18), remote(18), remote_xy(2,18), peers(3), hp(4), hl(3*n), rp(n+1), nodes(2*nnode)
+    integer, allocatable :: order(:), ci(:)
+    real(real64), allocatable :: vals(:)
+
+    call MPI_Comm_rank(comm,me,ierr)
+    call MPI_Comm_size(comm,np,ierr)
+    call grid_ids(me,.false.,ids,xy)
+    do variant = 1, size(labels)
+      nb = 0
+      nh = 0
+      hp(1) = 1
+      do peer = np-1, 0, -1
+        if (peer == me) cycle
+        nb = nb+1
+        peers(nb) = peer
+        call grid_ids(peer,.false.,remote,remote_xy)
+        do c = 0, nc-1
+          do i = 1, nnode
+            if (.not. any(remote(:nnode) == ids(i))) cycle
+            nh = nh+1
+            hl(nh) = i+c*nnode
+          end do
+        end do
+        hp(nb+1) = nh+1
+      end do
+
+      ! u, v, w couple to themselves and p; p couples to all.
+      coupled = .false.
+      do c = 1, nc
+        coupled(c,[c,nc]) = .true.
+        coupled(nc,c) = .true.
+      end do
+      if (variant == 7 .and. me == np-1) coupled(1,2) = .true.
+      allocate(ci(2*n*n))
+      nz = 0
+      rp(1) = 1
+      do c = 1, nc
+        do i = 1, nnode
+          length = 0
+          do j = 1, nnode
+            if (any(abs(xy(:,i)-xy(:,j)) > 1)) cycle
+            length = length+1
+            nodes(length) = j
+          end do
+          if (variant == 3 .or. (variant == 9 .and. me == 0 .and. c == 2 .and. i == 5)) &
+            nodes(:length) = nodes(length:1:-1)
+          if (variant == 3) then
+            length = length+1
+            nodes(length) = i
+          end if
+          if (variant == 5 .and. me == np-1) length = 0
+          do outer = 1, merge(length,nc,variant == 2)
+            do inner = 1, merge(nc,length,variant == 2)
+              d = merge(inner,outer,variant == 2)
+              k = merge(outer,inner,variant == 2)
+              if (.not. coupled(c,d)) cycle
+              if (variant == 8 .and. me == 0 .and. c == 3 .and. i == 5 .and. d == 3 .and. k == 2) cycle
+              nz = nz+1
+              ci(nz) = nodes(k)+(d-1)*nnode
+            end do
+          end do
+          rp(i+(c-1)*nnode+1) = nz+1
+        end do
+      end do
+      ci = ci(:nz)
+      vals = [((0.1_real64*(me+1)+sin(real(t,real64)))*10.0_real64**mod(t,7),t=1,nz)]
+
+      call ora_owner_mask(peers(:nb),hp(:nb+1),hl(:nh),me,owned,ncomponent=nc, &
+        rule=merge(ora_owner_split,ora_owner_min_rank,variant == 4))
+      if (variant /= 6) order = pack([((i+c*nnode,c=0,nc-1),i=1,nnode)],[((owned(i+c*nnode),c=0,nc-1),i=1,nnode)])
+      call ora_symbolic(general,rp,ci,peers(:nb),hp(:nb+1),hl(:nh),comm,owned=owned,owned_order=order,dedup=dedup)
+      call ora_symbolic(block,rp,ci,peers(:nb),hp(:nb+1),hl(:nh),comm,owned=owned,owned_order=order,dedup=dedup, &
+        force_rebuild=.true.,ncomponent=nc)
+      expected = variant <= 5
+      call require(.not. general%blocked .and. (block%blocked .eqv. expected),comm,'path: '//labels(variant))
+      call ora_numeric(general,vals)
+      call ora_numeric(block,vals)
+      call require(block%offset == general%offset .and. block%row_start == general%row_start .and. &
+        block%row_end == general%row_end,comm,'block row range: '//labels(variant))
+      call require(size(block%row_ptr) == size(general%row_ptr) .and. size(block%col_ind) == size(general%col_ind) &
+        .and. size(block%val) == size(general%val),comm,'block sizes: '//labels(variant))
+      call require(all(block%local_to_global == general%local_to_global),comm,'block map: '//labels(variant))
+      call require(all(block%row_ptr == general%row_ptr),comm,'block row_ptr: '//labels(variant))
+      call require(all(block%col_ind == general%col_ind),comm,'block columns: '//labels(variant))
+      call require(all(transfer(block%val,0_int64,size(block%val)) == &
+        transfer(general%val,0_int64,size(general%val))),comm,'block value bits: '//labels(variant))
+      if (me == 0) print '(a,l1,a)', 'PASS ncomponent, blocked=',block%blocked,': '//trim(labels(variant))
+      general = ora_plan()
+      deallocate(ci)
+      if (allocated(order)) deallocate(order)
+    end do
+  end subroutine check_blocks
 
   subroutine check_owner_mask_info(comm)
     integer, intent(in) :: comm

@@ -28,6 +28,8 @@ install(FILES "${CMAKE_CURRENT_BINARY_DIR}/ora-f-config.cmake" DESTINATION "${pa
 if(BUILD_TESTING)
   add_executable(test_ora test/test_ora.f90)
   target_link_libraries(test_ora PRIVATE ora-f::ora-f)
+  add_executable(bench_ora test/bench_ora.f90)
+  target_link_libraries(bench_ora PRIVATE ora-f::ora-f)
   add_test(NAME ora
     COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" 4 ${MPIEXEC_PREFLAGS}
       $<TARGET_FILE:test_ora> ${MPIEXEC_POSTFLAGS})

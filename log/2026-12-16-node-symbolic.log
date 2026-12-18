@@ -1,0 +1,85 @@
+2026-12-16  Node-level symbolic phase (ncomponent)
+==================================================
+
+Request: make ora_symbolic cheaper. The nonzero pattern of an FEM matrix is
+node graph x component coupling, so the merge can run on the node graph.
+
+Decisions
+- Fast path of ora_symbolic, not a separate entry point: optional
+  ncomponent, same scalar CRS input, same plan. The general path stays the
+  default and the fallback, and serves as the test reference.
+- Element connectivity as input was rejected: it repeats the duplicate
+  removal already done for the CRS, the CRS must be read anyway to place
+  the values, and constraints or merged nodes do not appear in it.
+- Fallback is collective (one MPI_Allreduce of the local result and the
+  coupling table), because send and receive layouts differ between paths.
+  plan%blocked reports the path taken.
+
+Implementation (src/ora.f90)
+- split_blocks: O(nnz) scan, no hash or sort, gives node CRS + coupling.
+- block_symbolic: calls ora_symbolic itself on the node graph, then expands
+  row_ptr, col_ind, local_slot, send_nz, recv_slot in closed form.
+  On the wire each node entry carries its coupled values together, so the
+  numeric message order differs from the general path; sizes are equal.
+- Requires node-interleaved owned_order. Component-major global numbering
+  falls back.
+- General path: rows without received columns whose global columns already
+  ascend skip the merge. This fires mostly inside the node-level call.
+
+Tests
+- test_ora: check_blocks compares ncomponent=4 with the general path (range,
+  map, row_ptr, col_ind, value bits) in nine variants, five on the node path
+  and four that must fall back on every rank; hash and sort; 4 and 2 ranks.
+  check_grid step 3 now uses ascending rows without duplicates, checking the
+  no-merge path against the dense reference.
+- Jobs: see Result.
+
+Benchmark (test/bench_ora.f90, test/bench.slurm.sh)
+- 200x24x120 trilinear elements, 7x1x4, 28 ranks, (u,v,w,p) with 10 of 16
+  blocks coupled, node-interleaved, minimum-rank owners. 2 cores per rank on
+  a shared node. ms, mean of 9 rebuilds after the first; rank mean / max.
+    symbolic before (9a54463)        437 / 500   job 28770464
+    symbolic general, after          436-450 / 499-554
+    symbolic ncomponent=4            103-107 / 108-113
+    numeric, either path             33-34 / 34-39
+  The "before" value matches the 451 / 509 ms measured in MPM-FEM for the
+  same grid and rank count.
+- Before: merge 418 of 437 ms (count pass 82, fill pass 336).
+- ncomponent=4: split 27, agree 1, node symbolic 10, col_ind 19, slots 28,
+  val allocation 11.
+- Tried and reverted: replacing the per-entry integer division in the scans
+  by a search from the previous component. No measurable gain (job 28770526).
+- Phase timers were in throwaway copies under ~/tmp/ora-block.
+
+Pitfall
+- ifx 2025.0.4 (PrgEnvIntel/2025) at -O2 and -O3 miscompiled the first version
+  of the benchmark's grid loop, do j = max(y-1,0), min(y+1,cells(2)): the last
+  j was skipped. -O0 -check all gave the right count (job 28770327). The loop
+  now tests inside, and the program checks the graph size. Jobs 28770184 and
+  the first half of 28770408 used the wrong matrix; do not use their times.
+- Cause, read from the assembly: the exit test changed from "old j >= upper"
+  to "incremented j >= upper". Per line of n nodes this gives 2n-2 neighbors
+  instead of 3n-2, which matches both wrong counts. With -opt-bisect-limit the
+  wrong test first appears at Intel's HIR loop stage (pass 1228, HIRLMMPass);
+  that may only be the first pass to regenerate code from HIR. -O1 and
+  -O3 -xHost keep a correct test. Runs confirm -O1 right, -O2 and -O3 wrong (28772857).
+- Putting the bounds in variables first does not help (job 28807831).
+- A 42-line program without MPI or ORA shows it with ifx 2024.0.0, 2025.0.4
+  and 2025.3.2 (job 28807892): 480 entries instead of 2080. gfortran 8.5 and
+  ifx -O0/-O1 are right. Small changes to the program hide or show it, and
+  the affected version changes with them.
+  Files: ~/tmp/ora-block/o3/report/ifx_do_trip.f90, job3.sh.
+- ifx 2026.3.0 (Intel conda channel, module ifx/2026.3.0) still fails it at
+  -O2 and -O3, with 1280 entries instead of 2080; -O0, -O1 and -O2 -xHost are
+  right. The s.F90 variants and the original benchmark pass at -O1 to -O3
+  (job 28879830, job4.sh).
+- Reported on the Intel Community forum on 2026-12-19, with ifx_do_trip.f90
+  attached: https://community.intel.com/t/ifx-o2-skips-the-last-iteration-of-do-loops-with-max-min-bounds-wrong-results-2024-0-to-2026-3-0/145808
+  No reply or bug ID yet.
+
+Not done
+- MPM-FEM does not pass ncomponent yet.
+
+Result
+- Final source: test job 28770621 (Debug and Release CTest, installed package),
+  benchmark job 28770620.

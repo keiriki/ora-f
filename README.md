@@ -29,6 +29,18 @@ call ora_numeric(plan, values)  ! 値だけが変わるステップではこの�
 - `owned_order`: 所有行の局所番号を、採番したい順に各 1 回ずつ並べる。省略時は局所番号順。
 - `force_rebuild`: `.true.` で再構築する。2 回目以降の呼び出しは、これを指定しないと何もせずに戻る。CRS 構造、ハロー、所有関係、`owned_order`、`comm` を変えたら全ランクで指定する。構造変更は自動検出しない。
 - `dedup`: 所有行の列を重複なしにまとめる方法。`ora_dedup_hash`（既定）はハッシュ表、`ora_dedup_sort` は全候補のソートと二分探索を使う。定数は `use ora` から取り込む。どちらの方法でも、結果の CRS、値、加算順序は同じ。
+- `ncomponent`: 節点あたりの成分数。指定すると、行列を節点グラフと成分の結合表に分解し、節点単位で symbolic を行ってから自由度単位に展開する。全ランクで同じ値を渡す。省略時と 1 のときは自由度単位で処理する。結果の CRS、値、加算順序は省略時と同じ。詳細は次節。
+
+## 節点単位の symbolic（`ncomponent`）
+
+4 成分の流体 FEM のように、1 つの節点グラフを成分間で共有する行列で `ora_symbolic` を速くします。ハッシュとソートの対象が、自由度単位の非ゼロ数から節点グラフの辺数に減ります。次の条件を全ランクで満たすときに使われます。
+
+- 局所行とハローが `ora_owner_split` と同じ並びである（局所行は成分ごとにまとめ、ハローの各区間は同じ節点列を成分ごとに繰り返す）。
+- 節点の全成分を同じランクが所有する。
+- `owned_order` が、所有節点ごとに全成分を続けて並べている。`owned_order` を省略すると成分ごとの番号になるため、対象外になる。
+- 成分 c の行が成分 d の列を持つかどうかが、全節点・全ランクで共通である。行の中では、どの成分の列も同じ節点を同じ順に並べている。成分の並べ方は問わない。
+
+1 つでも満たさなければ、全ランクで省略時と同じ処理に切り替わります。どちらを使ったかは `plan%blocked` で分かります（節点単位なら `.true.`）。
 
 ## 所有マスクの作成（`ora_owner_mask`）
 
@@ -78,6 +90,8 @@ cmake --install build/gnu-release --prefix /path/to/install/ora-f
 ```
 
 プリセットはほかに `gnu-debug`、`intel-llvm-release`、`intel-llvm-debug` があります。コンパイラやインストール先のパスは、`misc/CMakeUserPresets.json.template` をリポジトリのルートに `CMakeUserPresets.json` としてコピーして設定できます。テンプレートには configure プリセットしかないので、ビルドとテストは `cmake --build build/local-intel`、`ctest --test-dir build/local-intel` で行います。
+
+`bench_ora` は、流体 FEM を模した格子で `ora_symbolic` と `ora_numeric` の時間を測り、`ncomponent` の有無で結果がビット単位で一致することを確かめます。Laurel では `sbatch test/bench.slurm.sh` で投入します。
 
 利用側では `find_package(ora-f CONFIG REQUIRED)` で探し、`ora-f::ora-f` にリンクします。コンパイラ（`.mod` の形式）と MPI は、ライブラリのビルド時と互換なものを使ってください。
 
