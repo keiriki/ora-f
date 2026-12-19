@@ -1,0 +1,207 @@
+2026-12-19  ora_numeric breakdown and speed-up ideas
+================================================
+
+Measurement (job 28882724)
+- laurel, 28 ranks on one node, ifx 2025.0 -O3 -fp-model precise. Timers added
+  to a copy of src/ora.f90 and test/bench_ora.f90 in ~/tmp/ora-numeric/
+  (not in the repository). Mean per call over 50 calls, then mean (max) over ranks.
+- Grid 200x24x120, 7x4 ranks: per rank 5.76M input entries, 5.66M output
+  entries, 0.21M sent and 0.21M received.
+    pack 1.16 (1.4), post 0.34, waitall 0.49 (1.4), zero val 11.5 (12.0),
+    local add 18.9 (20.7), recv add 1.18 (1.7), total 33.5 (35.7) ms
+  Reference on the same node, all ranks at once: b=a+b over 5.76M doubles
+  16.3 ms; zero fill of 5.66M doubles 9.5 ms.
+- Grid 280x32x168 (14.9M entries per rank): total 85.3, zero val 30.2,
+  local add 48.8, communication phases about 5 ms.
+- The ncomponent plan gives the same times (same kernel).
+- Reading: communication is about 10%. Zero fill plus local add are about 90%
+  and run at memory bandwidth, about 0.12 ns per byte per rank. They move
+  44 B per entry: zero 16 (with write-allocate), add 28 (values 8, local_slot
+  4, val read and write 16). A faster loop alone gains little; fewer bytes do.
+- MPM-FEM 3D piping (28 ranks, 7.9M nonzeros per rank) measured 84 ms for
+  ora_numeric (MPM_F_solidWater logs/2026-11-24-ora-f-integration.txt), about
+  twice what the bench model predicts. Not explained yet.
+
+Ideas (three independent reviews: Codex gpt-6.3-astra xhigh, two Claude Opus
+xhigh; full reports in ~/tmp/ora-numeric/ideas-*.md; all gains are estimates)
+- All three rank first: the caller assembles straight into the final owned
+  layout. ORA exports, once per symbolic, the destination of each local entry
+  (slot in val, or position in the send buffer); numeric then only exchanges
+  and adds interface entries. 96% of output slots are a copy of one local
+  entry. Bench 33.5 -> about 2 ms. Trilinos Tpetra FECrsMatrix works this way
+  (owned rows first, aliased storage). Needs a caller change and no duplicate
+  columns within a local row; bits stay the same except a -0.0 the caller
+  assigns.
+- Internal only, bits unchanged: one pass per output row (zero, local add,
+  received add while the row is in cache), rows without receives before
+  MPI_Waitall, hot loops in procedures with explicit-shape or contiguous
+  arguments and without asynchronous. 44 -> 28 B per entry, 33.5 -> about
+  20 ms. Checked in assembly: today's local add is about 20 instructions per
+  entry and the zero fill is a scalar loop; in such a procedure it is 4
+  instructions and a memset. A no-MPI unit check gave the same bits for the
+  fused kernel, including -0.0 and receive-only slots.
+- Index-free maps (affine pieces per row, or node-level slots on the
+  ncomponent path): about 2.4 ms more, but 23 MB less plan memory per rank and
+  less symbolic time on the node path.
+- Streaming stores (no write-allocate): ifx 2025.0.4 emitted none for any
+  directive or option tried; measure before relying on it.
+- Out of scope (decided 2026-12-19): speed of the caller's step and of the
+  solver. Only ORA's own time counts here; FEM structure may be used to speed
+  up ORA.
+- Decided: do N1+N2, N4, N3, N5 in that order (docs/TODO.md), with a check of
+  the 84 ms gap before N4. Direct assembly is not an ORA item: it moves ORA's
+  local pass into the caller's assembly, so the gain belongs to the caller.
+
+Results of the new numeric (same bench copy with timers, 28 ranks, laurel)
+- N1+N2 (job 28900256): 200x24x120 33.6 -> 21.3 ms, 280x32x168 85.4 -> 53.6 ms.
+  Value-bit hashes equal to the old code on both grids and both paths
+  (90155CB916F90247, A94598F84F143FB4). CTest Debug/Release and the installed
+  package test pass (job 28900255).
+- 84 ms check (job 28900572): 200x33x120, 7.9M input entries per rank, the same
+  size as the MPM-FEM case. Old numeric 46.6 ms in node order and 47.6 ms in
+  component order (general path, no owned_order). So neither size nor
+  numbering explains 84 ms; the bench stays at the bandwidth estimate. The gap
+  must come from the run itself (other memory traffic on the node, ranks
+  arriving late, first call). New numeric at this size: 29.7 ms (node order),
+  30.7 ms (component order), bits equal to the old code.
+- N4 runs (job 28900783, 200x24x120, two repeats each): 93% of local entries
+  fall in runs (5.19M of 5.55M per rank). Numeric mean of the rank means
+  17.6-17.8 -> 16.7-16.8 ms in node order, 17.6-17.8 -> 16.5-17.3 ms in
+  component order, about 1 ms (5%). Bits equal. CTest passes (job 28900784).
+  Kept: same inputs and results, no new constraint.
+- N3 pack by runs (job 28901381, component order, general path): pack 0.71 ->
+  0.56 ms, total 19.4 -> 19.2 ms. About 1%; not adopted. It also helps only
+  the general path, because the ncomponent wire order interleaves components.
+- N5 reference (job 28901448, 5.66M doubles per rank, all 28 ranks at once):
+  read sum 6.4 ms, zero loop 9.1 ms, b = 0 + a 15.8 ms, the same with
+  non-temporal stores (C, _mm_stream_pd) 10.9 ms. The runs kernel is this copy,
+  so up to about 5 ms of 17 is in reach. ifx 2025.0.4 emits no non-temporal
+  store for !DIR$ VECTOR NONTEMPORAL with or without a variable list, nor with
+  -qopt-streaming-stores=always (checked again in assembly), so it needs C.
+- N5 in the numeric kernel (copies in ~/tmp/ora-numeric/new4, new5; jobs
+  28907380, 28907608). Contiguous runs written by a C helper (_mm_stream_pd,
+  one sfence at the end of the local rows): component order 17.1 -> 13.6 ms
+  (200x24x120) and 28.1 -> 22.1 ms (200x33x120); node order unchanged. A
+  stride count showed why: in node order every run has stride 4 (the input row
+  is component-major, the owned row node-major; mean run length 25.7), in
+  component order every run has stride 1 (mean length 64). Writing strided runs
+  with 8-byte non-temporal stores was slower (20.1-21.6 -> 22.9 ms), so only
+  stride 1 uses it.
+- Adopted as a CMake option ORA_NONTEMPORAL (default OFF): it needs a C
+  compiler and x86-64, a new build requirement, so the Fortran kernel stays the
+  default and is unchanged when the option is off. src/ora.f90 is now
+  preprocessed. The C file keeps 0.0 + x under icx's default fast FP model with
+  #pragma float_control(precise, on).
+- Repository check (tests jobs 28907714 ON, 28907715 OFF: CTest Debug/Release
+  and the installed package pass; bench jobs 28907716-28907718, OFF then ON in
+  the same allocation, mean of rank means): component order 200x24x120
+  17.9 -> 15.3 ms, node order 17.7 -> 17.7 ms, component order 200x33x120
+  26.7 -> 21.0 ms. Hashes equal between OFF and ON and with the old code.
+- Not done: turning node-order runs around (read strided, write contiguous) so
+  that N5 also helps there; node-level slots on the ncomponent path to drop
+  local_slot and its 28 ms in symbolic (both in docs/TODO.md).
+
+2026-12-20  Follow-up: symbolic run merge, compact slot table, node-order streaming
+- Why the general symbolic depends on the numbering (bench, 200x24x120):
+  node order 450 ms, component order 110 ms. The bench numbers local DOFs
+  component by component, and each local CRS row is ascending in local
+  numbers. With component-major global numbers the row stays ascending and
+  took the old shortcut (no receives, already ascending: copy). With node-major
+  global numbers the row becomes 4 ascending runs (u, v, w, p each with stride
+  4 in global numbers), so every row went through hash and sort (418 of 437 ms).
+- S12 run merge (src/ora.f90, merge_runs inside ora_symbolic): the candidates
+  of a row (local entries, then received ones) are split into strictly
+  ascending runs. One run: copy. Up to 16 runs: merge by taking the smallest run
+  head each time (linear scan of the heads), equal keys share a slot. More
+  runs: hash or sort as before (dedup option). Same columns and slots as the
+  hash/sort merge, so plans and value bits are unchanged. Applies to rows with
+  receives too. Pass 1 counts the runs of each row without storing keys
+  (row_runs), pass 2 copies single-run rows straight into col_ind: a first
+  version that gathered keys for every row made component order 112 -> 158 ms
+  (job 28912373), and a version with the copy only in pass 2 still 7 ms slower
+  than the old shortcut (job 28912450).
+- Compact slot table: after find_runs, local_slot keeps only the entries of
+  owned rows that are not runs, indexed through slot_ptr(r); plan%nin keeps the
+  input length for the numeric check. For the bench this is 0.36M of 5.76M
+  entries, so the plan shrinks by about 21 MB per rank (4 B per input entry).
+  The node path needs the full node-level slots of its node plan: they are
+  rebuilt from runs plus kept slots (expand_slots), cheap at node level.
+- Node path slot loop: the component of an input entry is now found by a range
+  check and divided only when the component changes (input rows are usually
+  grouped by component).
+- Node-order streaming (ORA_NONTEMPORAL): a C helper wrote node-order rows in
+  output order (w strided input streams, contiguous non-temporal output).
+  Node order OFF vs ON: 17.2-17.9 vs 17.0 ms (job 28912450), 16.4 vs 17.0 ms
+  (job 28912534), 7.9M entries 25.1 vs 24.2 ms. No clear gain; removed. The
+  same job also showed the general symbolic 10% slower in the ON build with the
+  same Fortran flags (171 vs 189 ms), likely a code generation side effect of
+  the extra internal procedure; checked again after removal (below).
+- gfortran 12.2 (PrgEnvGCC/2023, Intel MPI gfortran modules from
+  include/mpi/gfortran/11.1.0, mpif90): builds with ORA_NONTEMPORAL OFF and ON,
+  test_ora passes on 4 ranks (job 28912550).
+- Caveat on all bench jobs above: --rsc p=28:t=1:c=2 takes 56 of the 112
+  cores of a laurel node, and the other half ran other jobs (e.g. job 28912698
+  on xb0021 with CPUAlloc 224/224). Variants compared inside one job share the
+  node and conditions, so the comparisons hold; absolute numeric times may be
+  off because numeric is memory-bandwidth bound. From now on timing runs take
+  the whole node (c=4); test/bench.slurm.sh changed accordingly.
+
+The 84 ms in the MPM-FEM run (subagent investigation, scripts and copies in
+~/tmp/ora-real/, outputs /LARGE0/gr10353/suzuyu/ora-real/<job>.out)
+- The 84 ms is max_numeric (max over ranks) of job 27176918, which requested
+  --rsc p=28:t=1:c=1: 28 cores of a node shared with other jobs. The timer
+  covers only ora_numeric and the move_alloc of val around it, and starts right
+  after an MPI_Allreduce. Case piping_connected_top_3d, [7,1,4], node order via
+  owned_order, no ncomponent, min_rank owners. Per rank: 0.12-0.13M owned rows,
+  7.3-8.35M input nonzeros (mean 8.13M), about 0.25M entries sent/received.
+- On an exclusive whole node (job 28912469, c=4), the real run and the bench
+  (200x33x120) agree: old numeric about 34 ms mean / 38 ms max over ranks, new
+  numeric (snapshot) about 18 ms mean / 21 ms max. A barrier before the call
+  changes nothing (no arrival skew), the first call is not slower. On shared
+  nodes the real run and the bench also agree with each other: c=2 about 46/55
+  (old) and 27/29 (new), c=1 about 70-75/83-92 (old, the 84 ms) and 44/55 (new).
+  So the gap was the allocation (fewer cores and memory bandwidth shared with
+  other jobs), not ORA or the caller. The iteration counts of old and new match.
+- The new numeric crashed inside MPM-FEM: the caller moves plan%row_ptr,
+  col_ind and local_to_global out after symbolic, and the new kernels read
+  plan%row_ptr. Fixed: the plan keeps a private copy of the row bounds
+  (row_bounds, nrow+1 integers) and numeric reads only private arrays and val.
+  test_ora now moves row_ptr, col_ind, local_to_global and val out (val handed
+  back) before a numeric call; the unfixed debug build fails it with "Attempt to
+  fetch from allocatable variable ROW_PTR when it is not allocated" (job
+  28913977). README states which arrays may be moved out.
+
+Final comparison on a whole node (2026-12-20, job 28914140, xb0142, --rsc
+p=28:t=1:c=4, OMP_NUM_THREADS=1, 2 repeats each, interleaved). "old" is the
+current bench source linked against 6aaeee4; OFF/ON are the final code
+(row_bounds, compact slots, S12) built without/with ORA_NONTEMPORAL.
+Rank mean / rank max in ms, averaged over the 2 repeats.
+
+grid, numbering        phase               old            OFF            ON
+200x24x120 node        symbolic general    443.0/521.3    178.3/189.7    166.8/181.7
+                       symbolic ncomp=4     99.0/105.5    100.2/105.0     97.5/100.1
+                       numeric              24.4/ 28.4     12.0/ 13.9     12.0/ 13.4
+200x24x120 component   symbolic general     86.4/106.3     89.7/ 99.3     89.7/ 98.7
+                       symbolic ncomp=4     87.5/104.1     83.2/ 94.5     81.0/ 88.4
+                       numeric              25.0/ 29.7     12.6/ 14.7     10.3/ 11.5
+200x33x120 node        symbolic general    606.3/714.1    238.9/261.0    224.3/237.3
+                       symbolic ncomp=4    132.6/139.7    136.5/143.1    135.4/141.5
+                       numeric              33.8/ 38.6     17.0/ 19.4     17.0/ 18.4
+200x33x120 component   symbolic general    118.0/134.9    119.1/133.2    119.1/137.9
+                       symbolic ncomp=4    117.4/135.5    113.8/130.5    113.6/132.1
+                       numeric              34.0/ 41.7     17.5/ 19.1     14.6/ 16.2
+(numeric of the ncomponent path equals the general one within 0.5 ms.)
+
+- Value-bit hashes agree for old, OFF and ON on every grid: 90155CB916F90247,
+  D8D02A653720FF6F, C2800B58DB05054B, B9CDCE2D08168EEF.
+- numeric halves in every case; ORA_NONTEMPORAL=ON gains 18% only with
+  component numbering.
+- General symbolic with node numbering: 2.5x faster (S12 run merge). With
+  component numbering it is unchanged within noise on the whole node (the
+  half-node runs showed 106 -> 97 ms); the merge path costs nothing there.
+- The ON build's node-order symbolic is 7% faster here and was 10% slower in
+  an earlier half-node run; ora_symbolic's code is identical in both builds,
+  so this is code layout / run-to-run variation, not an effect of the option.
+- ifx placed merge_runs' local arrays in .bss (static), which is unsafe if
+  ora_symbolic is ever called from threads; merge_runs is now recursive, and
+  nm shows no new static symbols.

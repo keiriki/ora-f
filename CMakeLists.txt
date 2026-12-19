@@ -18,6 +18,14 @@ target_include_directories(ora-f PUBLIC
   "$<BUILD_INTERFACE:${module_dir}>"
   "$<INSTALL_INTERFACE:${install_module_dir}>")
 target_link_libraries(ora-f PUBLIC MPI::MPI_Fortran)
+set_source_files_properties(src/ora.f90 PROPERTIES Fortran_PREPROCESS ON)
+
+option(ORA_NONTEMPORAL "ora_numeric: write contiguous copied rows with non-temporal stores (x86-64, needs a C compiler)" OFF)
+if(ORA_NONTEMPORAL)
+  enable_language(C)
+  target_sources(ora-f PRIVATE src/ora_nontemporal.c)
+  target_compile_definitions(ora-f PRIVATE ORA_NONTEMPORAL)
+endif()
 
 install(TARGETS ora-f EXPORT ora-f-targets)
 install(FILES "${module_dir}/ora.mod" DESTINATION "${install_module_dir}")

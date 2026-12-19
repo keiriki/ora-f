@@ -2,6 +2,8 @@
 
 ORA（owned-row assembly）は、PETSc の `MatConvert(MATIS → MPIAIJ)` に相当する Fortran/MPI ライブラリです。各ランクが自ランクの要素だけから作った局所 CRS を受け取り、大域行ごとに所有ランクへ集めて加算します。
 
+流れと使い方の勘所を図で説明したページが `docs/pages/index.html` にあります。
+
 要素分割は非重複が前提です。overlapping Schwarz のように重複領域を含めると、その寄与も重複して加算されます。
 
 ## 最小例
@@ -28,7 +30,7 @@ call ora_numeric(plan, values)  ! 値だけが変わるステップではこの�
 - `owned`: 局所行ごとの所有フラグ。各自由度の所有ランクは 1 つ。指定するなら全ランクで渡す。省略時は `ora_owner_min_rank` で所有ランクを決める。
 - `owned_order`: 所有行の局所番号を、採番したい順に各 1 回ずつ並べる。省略時は局所番号順。
 - `force_rebuild`: `.true.` で再構築する。2 回目以降の呼び出しは、これを指定しないと何もせずに戻る。CRS 構造、ハロー、所有関係、`owned_order`、`comm` を変えたら全ランクで指定する。構造変更は自動検出しない。
-- `dedup`: 所有行の列を重複なしにまとめる方法。`ora_dedup_hash`（既定）はハッシュ表、`ora_dedup_sort` は全候補のソートと二分探索を使う。定数は `use ora` から取り込む。どちらの方法でも、結果の CRS、値、加算順序は同じ。
+- `dedup`: 所有行の列を重複なしにまとめる方法。`ora_dedup_hash`（既定）はハッシュ表、`ora_dedup_sort` は全候補のソートと二分探索を使う。ただし、列の候補（自ランクの列、続いて受信した列）が昇順の並び 16 本以下に分かれる行は、どちらを指定しても並びの先頭を比べる 1 回の走査でまとめる。定数は `use ora` から取り込む。どちらの方法でも、結果の CRS、値、加算順序は同じ。
 - `ncomponent`: 節点あたりの成分数。指定すると、行列を節点グラフと成分の結合表に分解し、節点単位で symbolic を行ってから自由度単位に展開する。全ランクで同じ値を渡す。省略時と 1 のときは自由度単位で処理する。結果の CRS、値、加算順序は省略時と同じ。詳細は次節。
 
 ## 節点単位の symbolic（`ncomponent`）
@@ -70,6 +72,7 @@ call ora_numeric(plan, values)  ! 値だけが変わるステップではこの�
 - `plan%row_ptr`, `plan%col_ind`, `plan%val`: 所有行の CRS。`col_ind` は大域番号で、行内で昇順。`val` は `ora_numeric` が埋める。自ランクの寄与を先に、続いて隣接ランクからの寄与を `peers` の順に加算する。
 - 大域番号は 1 始まりで、ランク順に振る。所有行範囲は `plan%row_start:plan%row_end`（`plan%offset = row_start-1`）。所有行がなければ `row_start=row_end+1`。
 - `plan%local_to_global(i)`: 局所自由度 `i` の大域番号。所有行範囲内なら、`local_to_global(i)-offset` が所有行だけを持つ局所ベクトルでの添字になる。右辺の加算と、解を共有自由度へ配る処理は呼び出し側で行う。
+- `ora_symbolic` の後、`plan%row_ptr`、`plan%col_ind`、`plan%local_to_global` は呼び出し側が `move_alloc` で取り出してよい。`ora_numeric` はプランの内部の配列と `plan%val` だけを使う。`plan%val` を取り出した場合は、`ora_numeric` の前に同じ長さで戻す。
 - `offset`, `row_start`, `row_end`, `local_to_global`, `col_ind` は `integer(int64)`。`plan%row_ptr` などの局所添字はデフォルト整数で、局所の非ゼロ数や隣接ランクごとの送受信要素数がその範囲を超えると `MPI_Abort` する。
 
 ## 使用上の注意
@@ -91,7 +94,9 @@ cmake --install build/gnu-release --prefix /path/to/install/ora-f
 
 プリセットはほかに `gnu-debug`、`intel-llvm-release`、`intel-llvm-debug` があります。コンパイラやインストール先のパスは、`misc/CMakeUserPresets.json.template` をリポジトリのルートに `CMakeUserPresets.json` としてコピーして設定できます。テンプレートには configure プリセットしかないので、ビルドとテストは `cmake --build build/local-intel`、`ctest --test-dir build/local-intel` で行います。
 
-`bench_ora` は、流体 FEM を模した格子で `ora_symbolic` と `ora_numeric` の時間を測り、`ncomponent` の有無で結果がビット単位で一致することを確かめます。Laurel では `sbatch test/bench.slurm.sh` で投入します。
+`-DORA_NONTEMPORAL=ON`（既定は `OFF`）にすると、`ora_numeric` が局所の値をそのまま写す連続した区間を、キャッシュを通さない書き込みで `val` に書きます。x86-64 と C コンパイラ（例: `-DCMAKE_C_COMPILER=icx`）が要ります。結果のビットは変わりません。Laurel の 28 ランクでは、成分ごとの大域番号で `ora_numeric` が 15〜21% 速くなり、節点順の番号では変わりませんでした（`log/2026-12-19-numeric-breakdown.log`）。
+
+`bench_ora` は、流体 FEM を模した格子で `ora_symbolic` と `ora_numeric` の時間を測り、`ncomponent` の有無で結果がビット単位で一致することを確かめます。値のビットのハッシュも出すので、ビルドや版の違いで結果が変わらないことも比べられます。6 番目の引数に `component` を渡すと、大域番号を成分ごとに付けます（既定は節点順）。Laurel では `sbatch test/bench.slurm.sh` で投入し、環境変数 `ORA_BENCH_ARGS` で引数を、`ORA_CMAKE_ARGS` で CMake の追加オプションを渡せます（`test/test.slurm.sh` も `ORA_CMAKE_ARGS` を受け取ります）。
 
 利用側では `find_package(ora-f CONFIG REQUIRED)` で探し、`ora-f::ora-f` にリンクします。コンパイラ（`.mod` の形式）と MPI は、ライブラリのビルド時と互換なものを使ってください。
 

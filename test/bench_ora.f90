@@ -1,5 +1,6 @@
 ! Time ora_symbolic and ora_numeric on a trilinear (u,v,w,p) grid split in x and z.
-! Arguments: elements in x, y, z, then ranks in x and z. The two paths must agree bit for bit.
+! Arguments: elements in x, y, z, then ranks in x and z, then optionally 'component' to number the global
+! DOFs component by component (no owned_order). The two paths must agree bit for bit.
 program bench_ora
   use iso_fortran_env, only: int64, real64, error_unit
   use mpi
@@ -14,6 +15,7 @@ program bench_ora
   logical, allocatable :: owned(:)
   real(real64), allocatable :: vals(:)
   character(16) :: arg
+  logical :: by_component = .false.
 
   call MPI_Init(ierr)
   call MPI_Comm_rank(MPI_COMM_WORLD,me,ierr)
@@ -25,6 +27,10 @@ program bench_ora
     if (a <= 3) read(arg,*) cells(a)
     if (a > 3) read(arg,*) parts(a-3)
   end do
+  if (command_argument_count() >= 6) then
+    call get_command_argument(6,arg)
+    by_component = arg == 'component'
+  end if
   call require(product(parts) == np,'rank count must equal the x-z split')
 
   ! box = first and last node in x, then in z; neighboring boxes share their boundary nodes.
@@ -122,8 +128,13 @@ contains
     do step = 1, nrepeat
       call MPI_Barrier(MPI_COMM_WORLD,ierr)
       start = MPI_Wtime()
-      call ora_symbolic(plan,rp,ci,peers(:nb),hp(:nb+1),hl(:nh),MPI_COMM_WORLD,owned=owned,owned_order=order, &
-        force_rebuild=.true.,ncomponent=ncomponent)
+      if (by_component) then
+        call ora_symbolic(plan,rp,ci,peers(:nb),hp(:nb+1),hl(:nh),MPI_COMM_WORLD,owned=owned, &
+          force_rebuild=.true.,ncomponent=ncomponent)
+      else
+        call ora_symbolic(plan,rp,ci,peers(:nb),hp(:nb+1),hl(:nh),MPI_COMM_WORLD,owned=owned,owned_order=order, &
+          force_rebuild=.true.,ncomponent=ncomponent)
+      end if
       symbolic(step) = MPI_Wtime()-start
     end do
     do step = 1, nrepeat
@@ -134,7 +145,23 @@ contains
     end do
     call report('symbolic '//label,symbolic)
     call report('numeric '//label,numeric)
+    call bits(plan%val,label)
   end subroutine measure
+
+  ! Order-sensitive hash of the value bits, to compare builds and versions.
+  subroutine bits(val, label)
+    real(real64), intent(in) :: val(:)
+    character(*), intent(in) :: label
+    integer(int64) :: h, all
+    integer :: q
+
+    h = 0
+    do q = 1, size(val)
+      h = ieor(h*31_int64+q, transfer(val(q),0_int64))
+    end do
+    call MPI_Reduce(h,all,1,MPI_INTEGER8,MPI_BXOR,0,MPI_COMM_WORLD,ierr)
+    if (me == 0) print '(a,z17)', 'value bits hash '//label//': ',all
+  end subroutine bits
 
   subroutine report(label, seconds)
     character(*), intent(in) :: label

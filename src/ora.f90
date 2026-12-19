@@ -20,7 +20,18 @@ module ora
     logical, public :: blocked=.false. ! built on the node graph (ncomponent)
     integer :: comm=MPI_COMM_NULL
     integer, allocatable :: peers(:), send_ptr(:), recv_ptr(:), requests(:)
-    integer, allocatable :: send_nz(:), own_ranges(:,:), local_slot(:), recv_slot(:)
+    integer :: nin=0 ! input entries
+    ! Private copy of row_ptr: callers may move the public CRS arrays out of the plan.
+    integer, allocatable :: row_bounds(:)
+    integer, allocatable :: send_nz(:), own_ranges(:,:), recv_slot(:)
+    ! Slots of the local entries of owned rows not written as runs, row by row: entry j of row r goes to
+    ! val(local_slot(slot_ptr(r)+j-own_ranges(1,r))).
+    integer, allocatable :: slot_ptr(:), local_slot(:)
+    ! Received entries of each owned row, in receive order: recv_order(recv_row_ptr(r):recv_row_ptr(r+1)-1).
+    integer, allocatable :: recv_row_ptr(:), recv_order(:)
+    ! Rows without received entries whose local entries fill every slot once, as runs (src, dst, length, stride):
+    ! val(dst+k*stride) = values(src+k). Row r uses runs(:,run_ptr(r):run_ptr(r+1)-1); none means scattered.
+    integer, allocatable :: run_ptr(:), runs(:,:)
     real(real64), allocatable :: send_values(:), recv_values(:)
   end type ora_plan
 contains
@@ -131,10 +142,12 @@ contains
     integer(int64), allocatable, asynchronous :: send_meta(:), recv_meta(:), send_cols(:), recv_cols(:)
     integer(int64), allocatable :: keys(:), columns(:)
     integer, allocatable :: owner(:), seen(:), owned_rows(:), recv_row_ptr(:), fill_pos(:), recv_order(:)
-    integer, allocatable :: meta_ptr(:), row_counts(:), touched(:), slot_of(:)
+    integer, allocatable :: meta_ptr(:), row_counts(:), touched(:), slot_of(:), row_runs(:)
+    ! Rows of at most max_runs ascending runs skip the hash or sort merge.
+    integer, parameter :: max_runs = 16
     integer :: rank, nproc, ierr, n, nb, i, j, k, lid, peer, count_owned, row, pos, m, pass, nunique
     integer :: last, idx, slot, width, info
-    integer(int64) :: local_count, candidates, key, previous
+    integer(int64) :: local_count, candidates
     logical, allocatable :: default_owned(:)
     logical :: rebuild, inter, use_hash
 
@@ -318,34 +331,12 @@ contains
       allocate(keys(2*width+1),source=0_int64)
       allocate(touched(width),slot_of(size(keys)))
     end if
-    allocate(plan%row_ptr(count_owned+1),plan%local_slot(size(col_idx)))
+    allocate(plan%row_ptr(count_owned+1),plan%local_slot(size(col_idx)),row_runs(count_owned))
     plan%row_ptr(1) = 1
     do pass = 1, 2
       do row = 1, count_owned
         lid = owned_rows(row)
-        ! Without received columns, an already ascending row needs no merge.
-        if (recv_row_ptr(row) == recv_row_ptr(row+1)) then
-          previous = 0_int64
-          do j = row_ptr(lid), row_ptr(lid+1)-1
-            key = plan%local_to_global(col_idx(j))
-            if (key <= previous) exit
-            previous = key
-          end do
-          if (j == row_ptr(lid+1)) then
-            if (pass == 1) then
-              last = plan%row_ptr(row)
-              call add_count(last,row_ptr(lid+1)-row_ptr(lid))
-              plan%row_ptr(row+1) = last
-            else
-              pos = plan%row_ptr(row)-row_ptr(lid)
-              do j = row_ptr(lid), row_ptr(lid+1)-1
-                plan%col_ind(pos+j) = plan%local_to_global(col_idx(j))
-                plan%local_slot(j) = pos+j
-              end do
-            end if
-            cycle
-          end if
-        end if
+        if (merge_runs(row,lid,pass)) cycle
         nunique = 0
         if (use_hash) then
           do j = row_ptr(lid), row_ptr(lid+1)-1
@@ -410,6 +401,9 @@ contains
 
     allocate(plan%val(size(plan%col_ind)),source=0.0_real64)
     allocate(plan%send_values(size(plan%send_nz)),plan%recv_values(size(plan%recv_slot)))
+    call move_alloc(recv_row_ptr,plan%recv_row_ptr)
+    call move_alloc(recv_order,plan%recv_order)
+    call find_runs(plan)
     plan%comm = comm
   contains
     subroutine add_count(total, extra)
@@ -419,6 +413,116 @@ contains
       if (extra < 0 .or. extra > huge(total)-total) call fail(comm, 'symbolic plan exceeds local index range')
       total = total + extra
     end subroutine add_count
+
+    ! A row whose candidates (local entries, then received ones) form at most max_runs strictly ascending
+    ! runs is merged in one sweep that keeps taking the smallest run head; a single run is copied. This gives
+    ! the same columns and slots as the hash or sort merge. Pass 1 counts the runs of each row in row_runs.
+    ! Returns false, having written nothing, if the row has more runs.
+    recursive logical function merge_runs(row, lid, pass) ! recursive: its arrays live on the stack
+      integer, intent(in) :: row, lid, pass
+      integer :: head(max_runs), tail(max_runs), nloc, nrecv, ncand, nrun, c, t, best, first, slot0, q
+      integer(int64) :: cur(max_runs), key, previous
+
+      first = row_ptr(lid)
+      nloc = row_ptr(lid+1)-first
+      q = recv_row_ptr(row)-1
+      nrecv = recv_row_ptr(row+1)-1-q
+      ncand = nloc+nrecv
+      if (pass == 1) then
+        nrun = min(ncand,1)
+        previous = 0_int64 ! global columns are positive
+        do c = 1, nloc
+          key = plan%local_to_global(col_idx(first+c-1))
+          if (key <= previous) nrun = nrun+1
+          previous = key
+        end do
+        do c = 1, nrecv
+          key = recv_cols(recv_order(q+c))
+          if (key <= previous) nrun = nrun+1
+          previous = key
+        end do
+        row_runs(row) = nrun
+      end if
+      nrun = row_runs(row)
+      merge_runs = nrun <= max_runs
+      if (.not. merge_runs) return
+      slot0 = plan%row_ptr(row)-1
+
+      if (nrun <= 1) then
+        ! Already ascending: the candidates are the row's columns in order.
+        if (pass == 1) then
+          nunique = ncand
+          last = plan%row_ptr(row)
+          call add_count(last,nunique)
+          plan%row_ptr(row+1) = last
+        else
+          do c = 1, nloc
+            plan%col_ind(slot0+c) = plan%local_to_global(col_idx(first+c-1))
+            plan%local_slot(first+c-1) = slot0+c
+          end do
+          do c = 1, nrecv
+            t = recv_order(q+c)
+            plan%col_ind(slot0+nloc+c) = recv_cols(t)
+            plan%recv_slot(t) = slot0+nloc+c
+          end do
+        end if
+        return
+      end if
+
+      nrun = 0
+      do c = 1, ncand
+        if (c <= nloc) then
+          key = plan%local_to_global(col_idx(first+c-1))
+        else
+          key = recv_cols(recv_order(q+c-nloc))
+        end if
+        if (c == 1) then
+          nrun = 1
+          head(1) = 1
+        else if (key <= columns(c-1)) then
+          tail(nrun) = c-1
+          nrun = nrun+1
+          head(nrun) = c
+        end if
+        columns(c) = key
+      end do
+      tail(nrun) = ncand
+      cur(:nrun) = columns(head(:nrun))
+
+      nunique = 0
+      previous = 0_int64
+      do c = 1, ncand
+        best = 1
+        do t = 2, nrun
+          if (cur(t) < cur(best)) best = t
+        end do
+        key = cur(best)
+        if (key /= previous) then
+          nunique = nunique+1
+          previous = key
+          if (pass == 2) plan%col_ind(slot0+nunique) = key
+        end if
+        if (pass == 2) then
+          t = head(best)
+          if (t <= nloc) then
+            plan%local_slot(first+t-1) = slot0+nunique
+          else
+            plan%recv_slot(recv_order(q+t-nloc)) = slot0+nunique
+          end if
+        end if
+        head(best) = head(best)+1
+        if (head(best) > tail(best)) then
+          cur(best) = huge(key)
+        else
+          cur(best) = columns(head(best))
+        end if
+      end do
+      if (pass == 1) then
+        last = plan%row_ptr(row)
+        call add_count(last,nunique)
+        plan%row_ptr(row+1) = last
+      end if
+    end function merge_runs
 
     subroutine add_column(key)
       integer(int64), intent(in) :: key
@@ -475,11 +579,11 @@ contains
     integer, optional, intent(in) :: owned_order(:), dedup
     type(ora_plan) :: nodes
     integer, allocatable :: node_ptr(:), node_col(:), node_halo_ptr(:), node_halo(:), node_order(:)
-    integer, allocatable :: slot_row(:), sent_at(:)
+    integer, allocatable :: slot_row(:), sent_at(:), node_slot(:)
     logical, allocatable :: node_owned(:)
     logical :: ok, coupled(nc,nc)
     integer :: votes(1+2*nc*nc), width(nc), before(nc), place(nc,nc), comps(nc,nc), cursor(nc)
-    integer :: n, nnode, nrow, total, length, i, j, k, c, d, m, r, lo, row, pos, first, slot, ierr
+    integer :: n, nnode, nrow, total, length, i, j, k, c, d, m, q, r, lo, row, pos, first, slot, ierr
 
     n = size(mine)
     nnode = n/nc
@@ -498,6 +602,7 @@ contains
 
     call ora_symbolic(nodes,node_ptr,node_col,peers,node_halo_ptr,node_halo,comm,owned=node_owned, &
       owned_order=node_order,dedup=dedup)
+    call expand_slots(nodes,node_slot)
 
     total = 0
     do c = 1, nc
@@ -554,18 +659,27 @@ contains
         row = i+(c-1)*nnode
         plan%local_to_global(row) = nc*(nodes%local_to_global(i)-1)+c
         cursor = node_ptr(i)-1
+        ! Entries of one component usually follow each other: divide only when the component changes.
+        d = 1
+        lo = 0
         if (r > 0) then
           plan%own_ranges(:,nc*(r-1)+c) = [row_ptr(row),row_ptr(row+1)-1]
           pos = plan%row_ptr(nc*(r-1)+c)-1
           first = nodes%row_ptr(r)
           do j = row_ptr(row), row_ptr(row+1)-1
-            d = (col_idx(j)-1)/nnode+1
+            if (col_idx(j) <= lo .or. col_idx(j) > lo+nnode) then
+              d = (col_idx(j)-1)/nnode+1
+              lo = (d-1)*nnode
+            end if
             cursor(d) = cursor(d)+1
-            plan%local_slot(j) = pos+(nodes%local_slot(cursor(d))-first)*width(c)+place(c,d)
+            plan%local_slot(j) = pos+(node_slot(cursor(d))-first)*width(c)+place(c,d)
           end do
         else
           do j = row_ptr(row), row_ptr(row+1)-1
-            d = (col_idx(j)-1)/nnode+1
+            if (col_idx(j) <= lo .or. col_idx(j) > lo+nnode) then
+              d = (col_idx(j)-1)/nnode+1
+              lo = (d-1)*nnode
+            end if
             cursor(d) = cursor(d)+1
             plan%send_nz(sent_at(cursor(d))+before(c)+place(c,d)) = j
           end do
@@ -584,9 +698,26 @@ contains
         end do
       end do
     end do
+    ! Node entry j of row r carries the values total*(j-1)+before(c)+d of the row's component rows c.
+    allocate(plan%recv_row_ptr(nc*nrow+1),plan%recv_order(size(plan%recv_slot)))
+    plan%recv_row_ptr(1) = 1
+    m = 0
+    do r = 1, nrow
+      do c = 1, nc
+        do q = nodes%recv_row_ptr(r), nodes%recv_row_ptr(r+1)-1
+          j = nodes%recv_order(q)
+          do d = 1, width(c)
+            m = m+1
+            plan%recv_order(m) = total*(j-1)+before(c)+d
+          end do
+        end do
+        plan%recv_row_ptr(nc*(r-1)+c+1) = m+1
+      end do
+    end do
 
     allocate(plan%val(size(plan%col_ind)),source=0.0_real64)
     allocate(plan%send_values(size(plan%send_nz)),plan%recv_values(size(plan%recv_slot)))
+    call find_runs(plan)
     plan%blocked = .true.
     plan%comm = comm
   contains
@@ -688,17 +819,103 @@ contains
     ok = .true.
   end subroutine split_blocks
 
+  ! Describe each owned row that receives nothing and whose local entries hit every slot of the row exactly once
+  ! as runs of constant stride. Runs shorter than min_run make the row fall back to the scattered kernel.
+  subroutine find_runs(plan)
+    type(ora_plan), intent(inout) :: plan
+    integer, parameter :: min_run = 4
+    integer, allocatable :: hit(:), runs(:,:)
+    integer :: nrow, r, j, first, last, width, nrun, total, stride, start
+
+    nrow = size(plan%row_ptr)-1
+    width = 0
+    do r = 1, nrow
+      width = max(width,plan%row_ptr(r+1)-plan%row_ptr(r))
+    end do
+    ! Every run is at least min_run long unless it is the whole row.
+    allocate(hit(width),source=0)
+    allocate(runs(4,size(plan%local_slot)/min_run+nrow))
+    allocate(plan%run_ptr(nrow+1))
+    plan%run_ptr(1) = 1
+    total = 0
+    rows: do r = 1, nrow
+      plan%run_ptr(r+1) = total+1
+      first = plan%own_ranges(1,r)
+      last = plan%own_ranges(2,r)
+      if (plan%recv_row_ptr(r+1) /= plan%recv_row_ptr(r)) cycle
+      if (last-first+1 /= plan%row_ptr(r+1)-plan%row_ptr(r) .or. last < first) cycle
+      do j = first, last
+        if (hit(plan%local_slot(j)-plan%row_ptr(r)+1) == r) cycle rows
+        hit(plan%local_slot(j)-plan%row_ptr(r)+1) = r
+      end do
+      nrun = 0
+      start = first
+      do while (start <= last)
+        stride = 1
+        if (start < last) stride = plan%local_slot(start+1)-plan%local_slot(start)
+        j = start+1
+        do while (j <= last)
+          if (plan%local_slot(j)-plan%local_slot(j-1) /= stride) exit
+          j = j+1
+        end do
+        if (j-start < min(min_run,last-first+1)) cycle rows
+        nrun = nrun+1
+        runs(:,total+nrun) = [start,plan%local_slot(start),j-start,stride]
+        start = j
+      end do
+      total = total+nrun
+      plan%run_ptr(r+1) = total+1
+    end do rows
+    plan%runs = runs(:,:total)
+    plan%row_bounds = plan%row_ptr
+
+    ! Keep slots only for the rows that are not runs.
+    allocate(plan%slot_ptr(nrow+1))
+    plan%slot_ptr(1) = 1
+    do r = 1, nrow
+      plan%slot_ptr(r+1) = plan%slot_ptr(r)
+      if (plan%run_ptr(r+1) == plan%run_ptr(r)) &
+        plan%slot_ptr(r+1) = plan%slot_ptr(r)+plan%own_ranges(2,r)-plan%own_ranges(1,r)+1
+    end do
+    deallocate(hit)
+    allocate(hit(plan%slot_ptr(nrow+1)-1))
+    do r = 1, nrow
+      first = plan%own_ranges(1,r)
+      hit(plan%slot_ptr(r):plan%slot_ptr(r+1)-1) = plan%local_slot(first:first+plan%slot_ptr(r+1)-plan%slot_ptr(r)-1)
+    end do
+    plan%nin = size(plan%local_slot)
+    call move_alloc(hit,plan%local_slot)
+  end subroutine find_runs
+
+  ! The slot of every local entry of an owned row (0 for other entries), from runs and kept slots.
+  subroutine expand_slots(plan, slot)
+    type(ora_plan), intent(in) :: plan
+    integer, allocatable, intent(out) :: slot(:)
+    integer :: r, q, k, first
+
+    allocate(slot(plan%nin),source=0)
+    do r = 1, size(plan%row_bounds)-1
+      first = plan%own_ranges(1,r)
+      do q = plan%run_ptr(r), plan%run_ptr(r+1)-1
+        do k = 0, plan%runs(3,q)-1
+          slot(plan%runs(1,q)+k) = plan%runs(2,q)+k*plan%runs(4,q)
+        end do
+      end do
+      k = plan%slot_ptr(r+1)-plan%slot_ptr(r)
+      slot(first:first+k-1) = plan%local_slot(plan%slot_ptr(r):plan%slot_ptr(r+1)-1)
+    end do
+  end subroutine expand_slots
+
   subroutine ora_numeric(plan, values)
     type(ora_plan), asynchronous, intent(inout) :: plan
     real(real64), intent(in) :: values(:)
-    integer :: i, j, k, nb, nsend, nrecv, ierr
+    integer :: i, nb, nsend, nrecv, nrow, ierr
 
     if (plan%comm == MPI_COMM_NULL) error stop 'ora_numeric requires ora_symbolic first'
-    if (size(values) /= size(plan%local_slot)) call fail(plan%comm, 'numeric input length changed')
+    if (size(values) /= plan%nin) call fail(plan%comm, 'numeric input length changed')
     nb = size(plan%peers)
-    do j = 1, size(plan%send_nz)
-      plan%send_values(j) = values(plan%send_nz(j))
-    end do
+    nrow = size(plan%row_bounds)-1
+    call pack_values(size(plan%send_nz),size(values),plan%send_nz,values,plan%send_values)
     plan%requests = MPI_REQUEST_NULL
     do i = 1, nb
       nsend = plan%send_ptr(i+1)-plan%send_ptr(i)
@@ -714,22 +931,108 @@ contains
         if (ierr /= MPI_SUCCESS) call fail(plan%comm, 'posting numeric send failed')
       end if
     end do
+    ! Rows without received entries need no message; build them while the messages travel.
+    call local_rows(nrow,size(plan%val),size(values),size(plan%runs,2),size(plan%local_slot),plan%row_bounds, &
+      plan%own_ranges,plan%recv_row_ptr,plan%run_ptr,plan%runs,plan%slot_ptr,plan%local_slot,values,plan%val)
     call MPI_Waitall(2*nb,plan%requests,MPI_STATUSES_IGNORE,ierr)
     if (ierr /= MPI_SUCCESS) call fail(plan%comm, 'numeric MPI exchange failed')
+    call received_rows(nrow,size(plan%val),size(values),size(plan%recv_slot),size(plan%local_slot),plan%row_bounds, &
+      plan%own_ranges,plan%recv_row_ptr,plan%slot_ptr,plan%local_slot,values,plan%recv_order,plan%recv_slot, &
+      plan%recv_values,plan%val)
+  end subroutine ora_numeric
 
-    plan%val = 0.0_real64
-    do i = 1, size(plan%own_ranges,2)
-      do j = plan%own_ranges(1,i), plan%own_ranges(2,i)
-        k = plan%local_slot(j)
-        plan%val(k) = plan%val(k) + values(j)
+  ! The numeric kernels take explicit-shape arrays without the asynchronous attribute so the compiler can
+  ! keep indexes in registers; ora_numeric calls them only while their arrays take no part in a pending
+  ! message. Each output row is zeroed, then gets its local entries in input order and its received entries
+  ! in receive order, so every value is summed in the same order as a separate zero pass would give.
+  subroutine pack_values(nsend, nin, send_nz, values, send_values)
+    integer, intent(in) :: nsend, nin, send_nz(nsend)
+    real(real64), intent(in) :: values(nin)
+    real(real64), intent(out) :: send_values(nsend)
+    integer :: j
+
+    do j = 1, nsend
+      send_values(j) = values(send_nz(j))
+    end do
+  end subroutine pack_values
+
+  subroutine local_rows(nrow, nval, nin, nrun, nslot, row_ptr, own_ranges, recv_row_ptr, run_ptr, runs, slot_ptr, &
+    local_slot, values, val)
+    integer, intent(in) :: nrow, nval, nin, nrun, row_ptr(nrow+1), own_ranges(2,nrow), recv_row_ptr(nrow+1)
+    integer, intent(in) :: nslot, run_ptr(nrow+1), runs(4,nrun), slot_ptr(nrow+1), local_slot(nslot)
+    real(real64), intent(in) :: values(nin)
+    real(real64), intent(inout) :: val(nval)
+    integer :: r, j, k, q, src, dst, stride
+#ifdef ORA_NONTEMPORAL
+    interface
+      subroutine ora_stream_add0(dst, src, n) bind(c)
+        use, intrinsic :: iso_c_binding, only: c_int
+        import :: real64
+        real(real64) :: dst(*)
+        real(real64), intent(in) :: src(*)
+        integer(c_int), value :: n
+      end subroutine ora_stream_add0
+      subroutine ora_store_fence() bind(c)
+      end subroutine ora_store_fence
+    end interface
+#endif
+
+    do r = 1, nrow
+      if (recv_row_ptr(r+1) /= recv_row_ptr(r)) cycle
+      if (run_ptr(r+1) > run_ptr(r)) then
+        ! Each slot gets exactly one local value; adding it to +0.0 keeps the bits of the scattered kernel.
+        do q = run_ptr(r), run_ptr(r+1)-1
+          src = runs(1,q)
+          dst = runs(2,q)
+          stride = runs(4,q)
+#ifdef ORA_NONTEMPORAL
+          ! Non-temporal stores pay off only for contiguous runs; strided ones were slower.
+          if (stride == 1) then
+            call ora_stream_add0(val(dst),values(src),runs(3,q))
+            cycle
+          end if
+#endif
+          do k = 0, runs(3,q)-1
+            val(dst+k*stride) = 0.0_real64 + values(src+k)
+          end do
+        end do
+        cycle
+      end if
+      val(row_ptr(r):row_ptr(r+1)-1) = 0.0_real64
+      q = slot_ptr(r)-own_ranges(1,r)
+      do j = own_ranges(1,r), own_ranges(2,r)
+        k = local_slot(q+j)
+        val(k) = val(k) + values(j)
       end do
     end do
-    ! The flat receive buffers preserve the caller's neighbor order.
-    do j = 1, size(plan%recv_slot)
-      k = plan%recv_slot(j)
-      plan%val(k) = plan%val(k) + plan%recv_values(j)
+#ifdef ORA_NONTEMPORAL
+    call ora_store_fence()
+#endif
+  end subroutine local_rows
+
+  subroutine received_rows(nrow, nval, nin, nrecv, nslot, row_ptr, own_ranges, recv_row_ptr, slot_ptr, local_slot, &
+    values, recv_order, recv_slot, recv_values, val)
+    integer, intent(in) :: nrow, nval, nin, nrecv, nslot, row_ptr(nrow+1), own_ranges(2,nrow), recv_row_ptr(nrow+1)
+    integer, intent(in) :: slot_ptr(nrow+1), local_slot(nslot), recv_order(nrecv), recv_slot(nrecv)
+    real(real64), intent(in) :: values(nin), recv_values(nrecv)
+    real(real64), intent(inout) :: val(nval)
+    integer :: r, j, k, q
+
+    do r = 1, nrow
+      if (recv_row_ptr(r+1) == recv_row_ptr(r)) cycle
+      val(row_ptr(r):row_ptr(r+1)-1) = 0.0_real64
+      q = slot_ptr(r)-own_ranges(1,r)
+      do j = own_ranges(1,r), own_ranges(2,r)
+        k = local_slot(q+j)
+        val(k) = val(k) + values(j)
+      end do
+      do q = recv_row_ptr(r), recv_row_ptr(r+1)-1
+        j = recv_order(q)
+        k = recv_slot(j)
+        val(k) = val(k) + recv_values(j)
+      end do
     end do
-  end subroutine ora_numeric
+  end subroutine received_rows
 
   pure logical function valid_ptr(ptr, n)
     integer, intent(in) :: ptr(:), n

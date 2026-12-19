@@ -10,6 +10,7 @@ set -eo pipefail
 module purge
 module load PrgEnvIntel/2025
 set -u
+# ORA_CMAKE_ARGS: extra configure options, e.g. "-DORA_NONTEMPORAL=ON -DCMAKE_C_COMPILER=icx".
 
 repo=${SLURM_SUBMIT_DIR:?}
 root=${LARGEDIR:?}/ora-f/${SLURM_JOB_ID:?}
@@ -18,7 +19,7 @@ export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
 cd "$repo"
 for preset in intel-llvm-debug intel-llvm-release; do
   build="$root/build/$preset"
-  cmake --preset "$preset" -B "$build" -DMPIEXEC_EXECUTABLE="$(command -v srun)" -DMPIEXEC_NUMPROC_FLAG=-n \
+  cmake --preset "$preset" -B "$build" ${ORA_CMAKE_ARGS:-} -DMPIEXEC_EXECUTABLE="$(command -v srun)" -DMPIEXEC_NUMPROC_FLAG=-n \
     > "$root/configure-$preset.log" 2>&1
   cmake --build "$build" -j4 > "$root/build-$preset.log" 2>&1
   ctest --test-dir "$build" -V | tee "$root/test-$preset.log"

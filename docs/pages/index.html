@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ORA の使い方</title>
+<style>
+:root {
+  /* Radix Colors (light): slate, blue, grass, amber, tomato */
+  --slate-1: #fcfcfd; --slate-2: #f9f9fb; --slate-3: #f0f0f3; --slate-5: #e0e1e6; --slate-6: #d9d9e0;
+  --slate-7: #cdced6; --slate-9: #8b8d98; --slate-11: #60646c; --slate-12: #1c2024;
+  --blue-3: #e6f4fe; --blue-5: #c2e5ff; --blue-9: #0090ff; --blue-11: #0d74ce;
+  --grass-3: #e9f6e9; --grass-5: #c9e8ca; --grass-11: #2a7e3b;
+  --amber-3: #fff7c2; --amber-5: #ffe28a; --amber-11: #ab6400;
+  --tomato-3: #feebe7; --tomato-5: #fdbdaf; --tomato-11: #d13415;
+  --font-body: "Noto Sans JP", "Hiragino Sans", "Yu Gothic", YuGothic, Meiryo, sans-serif;
+  --font-mono: "Noto Sans Mono", Consolas, "SFMono-Regular", Menlo, monospace;
+  --text-small: 12px; --text-body: 16px; --text-heading: 24px; --text-title: 32px;
+  font-family: var(--font-body);
+  font-feature-settings: "halt";
+  font-size: var(--text-body);
+  font-synthesis: none;
+  line-height: 1.75;
+  color: var(--slate-12);
+  background: #fff;
+  overflow-wrap: break-word;
+}
+body { margin: 0; }
+main { max-inline-size: 52rem; margin-inline: auto; padding: 48px 24px 96px; }
+h1 { font-size: var(--text-title); font-weight: 700; line-height: 1.3; margin: 0 0 16px; }
+h2 { font-size: var(--text-heading); font-weight: 700; line-height: 1.4; margin: 64px 0 16px; }
+h3 { font-size: var(--text-body); font-weight: 700; margin: 32px 0 8px; }
+h1, h2, h3 { text-wrap: balance; word-break: auto-phrase; }
+p, li { text-wrap: pretty; }
+p { margin: 0 0 16px; }
+ul, ol { margin: 0 0 16px; padding-inline-start: 1.5em; }
+li + li { margin-block-start: 4px; }
+a { color: var(--blue-11); }
+.lead { color: var(--slate-11); }
+nav ol { columns: 2; column-gap: 32px; padding-inline-start: 1.5em; color: var(--slate-11); }
+code, pre { font-family: var(--font-mono); font-feature-settings: normal; }
+:not(pre) > code { background: var(--slate-3); border-radius: 4px; padding: 1px 4px; }
+pre { background: var(--slate-2); border: 0.5px solid var(--slate-6); border-radius: 8px; padding: 16px; overflow-x: auto; line-height: 1.6; margin: 0 0 16px; }
+.table-wrapper { overflow: auto; max-inline-size: 100%; margin: 0 0 16px; }
+table { border-collapse: collapse; inline-size: 100%; font-size: var(--text-small); line-height: 1.6; }
+caption { text-align: start; color: var(--slate-11); padding-block-end: 8px; }
+th, td { border-block-end: 0.5px solid var(--slate-6); padding: 8px 12px 8px 0; text-align: start; vertical-align: top; }
+thead th { font-weight: 600; color: var(--slate-11); border-block-end-color: var(--slate-9); }
+td.num, th.num { text-align: end; font-variant-numeric: tabular-nums; white-space: nowrap; }
+figure { margin: 24px 0 32px; }
+figure svg { display: block; inline-size: min(100%, 760px); block-size: auto; }
+figcaption { font-size: var(--text-small); color: var(--slate-11); margin-block-start: 8px; }
+.note { background: var(--slate-2); border-radius: 8px; padding: 12px 16px; margin: 0 0 16px; }
+.note p:last-child { margin: 0; }
+svg text { font-family: var(--font-body); font-feature-settings: normal; }
+svg .mono { font-family: var(--font-mono); }
+</style>
+</head>
+<body>
+<main>
+<h1>ORA の使い方</h1>
+<p class="lead">ORA（owned-row assembly）は、各 MPI ランクが自分の要素だけから作った行列を、大域行ごとにその行を持つランクへ集めて足し合わせる Fortran/MPI ライブラリです。PETSc の <code>MatConvert(MATIS → MPIAIJ)</code> に相当します。引数の細かい規則は <a href="../../README.md">README</a> にあり、このページでは流れと使い方の勘所を図で説明します。</p>
+
+<nav aria-label="目次">
+<ol>
+<li><a href="#flow">全体の流れ</a></li>
+<li><a href="#call">呼び出し方</a></li>
+<li><a href="#input">入力</a></li>
+<li><a href="#result">結果</a></li>
+<li><a href="#fast">速く使うには</a></li>
+<li><a href="#symbolic">symbolic の手順</a></li>
+<li><a href="#numeric">numeric の手順</a></li>
+<li><a href="#build">ビルドと確認</a></li>
+<li><a href="#caution">注意</a></li>
+</ol>
+</nav>
+
+<h2 id="flow">全体の流れ</h2>
+<p>やりたいことは、領域分割した FEM で、連立方程式 Ax=b を並列ソルバに渡せる形にすることです。各ランクは自分の要素だけから Ax=b の一部（局所行列）を組み立てます。並列ソルバは、各ランクが大域行列の連続した行（行分散型の CRS）を持つ形を求めます。</p>
+<p>ORA は、局所行列の各行を、その行を受け持つランク（所有ランク）へ移します。手順は次の 3 つです（図 1）。</p>
+<ol>
+<li>各行の所有ランクを決める。複数のランクに出てくる境目の節点の行は、どれか 1 つのランクが受け持つ。</li>
+<li>各行に大域番号を付け、列も大域番号に直す。</li>
+<li>所有していない行を所有ランクへ移す。</li>
+</ol>
+<p>右辺 b も同じ行の対応で移します。ORA が扱うのは行列 A で、b を移す処理は呼び出し側で行います。移した先で同じ行が重なったときの扱いなど、細部は<a href="#result">結果</a>以降の節で説明します。</p>
+
+<figure>
+<svg viewBox="0 0 760 250" role="img" aria-labelledby="fig1-title">
+<title id="fig1-title">ランク 1 にもある行 3 が、所有ランクのランク 0 へ移される様子</title>
+<g font-size="12">
+  <text x="20" y="24" fill="#60646c">局所行列（各ランクの要素だけ）</text>
+  <text x="470" y="24" fill="#60646c">所有行の CRS（ORA の結果）</text>
+  <text x="20" y="56" font-weight="600">ランク 0</text>
+  <rect x="90" y="40" width="200" height="22" fill="#f0f0f3"/><text x="98" y="56">行 1</text>
+  <rect x="90" y="66" width="200" height="22" fill="#f0f0f3"/><text x="98" y="82">行 2</text>
+  <rect x="90" y="92" width="200" height="22" fill="#e6f4fe" stroke="#0090ff" stroke-width="0.5"/><text x="98" y="108">行 3（部分和）</text>
+  <text x="20" y="160" font-weight="600">ランク 1</text>
+  <rect x="90" y="144" width="200" height="22" fill="#e6f4fe" stroke="#0090ff" stroke-width="0.5"/><text x="98" y="160">行 3（部分和）</text>
+  <rect x="90" y="170" width="200" height="22" fill="#f0f0f3"/><text x="98" y="186">行 4</text>
+  <rect x="90" y="196" width="200" height="22" fill="#f0f0f3"/><text x="98" y="212">行 5</text>
+  <path d="M292 155 C 380 155, 380 103, 462 103" fill="none" stroke="#0d74ce" stroke-width="1.2" marker-end="url(#arr1)"/>
+  <text x="300" y="184" fill="#0d74ce">所有ランクへ移す</text>
+  <text x="470" y="56" font-weight="600">ランク 0</text>
+  <rect x="540" y="40" width="200" height="22" fill="#f0f0f3"/><text x="548" y="56">行 1</text>
+  <rect x="540" y="66" width="200" height="22" fill="#f0f0f3"/><text x="548" y="82">行 2</text>
+  <rect x="540" y="92" width="200" height="22" fill="#c2e5ff"/><text x="548" y="108">行 3（両方の和）</text>
+  <text x="470" y="160" font-weight="600">ランク 1</text>
+  <rect x="540" y="144" width="200" height="22" fill="#f0f0f3"/><text x="548" y="160">行 4</text>
+  <rect x="540" y="170" width="200" height="22" fill="#f0f0f3"/><text x="548" y="186">行 5</text>
+</g>
+<defs><marker id="arr1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#0d74ce"/></marker></defs>
+</svg>
+<figcaption>図 1　行 3 は両ランクの要素に含まれる節点の行で、ランク 0 が受け持ちます。ランク 1 の行 3 はランク 0 へ移ります（移した先で足し合わせます）。</figcaption>
+</figure>
+
+<p>処理は 2 つの呼び出しに分かれています。</p>
+<ul>
+<li><code>ora_symbolic</code> は、非ゼロの並び（どの行のどの列に値があるか）だけを使って、結果の CRS の形と、numeric で値をどこへ送りどこへ足すかの表（プラン）を作ります。非ゼロの並びが変わったときだけ呼びます。</li>
+<li><code>ora_numeric</code> は、プランに従って値を送り、所有行の値を足し合わせます。値だけが変わる各ステップで呼びます。</li>
+</ul>
+
+<h2 id="call">呼び出し方</h2>
+<p>最小の例です。MPI の初期化後、入力配列を用意して、コミュニケータの全ランクで同じ順に呼びます。</p>
+<pre><code>use ora, only: ora_plan, ora_symbolic, ora_numeric
+type(ora_plan) :: plan
+
+call ora_symbolic(plan, row_ptr, col_idx, peers, halo_ptr, halo_lid, comm)
+call ora_numeric(plan, values)   ! 値だけが変わるステップではこれだけ</code></pre>
+
+<p>2 回目以降の <code>ora_symbolic</code> は、何もせずに戻ります。非ゼロの並び、ハロー、所有関係、番号の付け方、コミュニケータのどれかを変えたら、全ランクで <code>force_rebuild=.true.</code> を付けて作り直します。ORA はこれらの変化を自動では検出しません。</p>
+
+<p>4 成分（u, v, w, p）の流体 FEM で、節点ごとに番号を付け、節点単位の symbolic を使う例です。</p>
+<pre><code>use ora, only: ora_plan, ora_symbolic, ora_numeric, ora_owner_mask, ora_owner_min_rank
+logical, allocatable :: owned(:)
+integer, allocatable :: order(:)
+
+allocate(owned(size(row_ptr)-1))
+call ora_owner_mask(peers, halo_ptr, halo_lid, rank, owned, rule=ora_owner_min_rank)
+! 所有する節点ごとに 4 成分を続けて並べる（局所行は成分ごとにまとめてある）
+order = pack([((i+c*nnode, c=0,3), i=1,nnode)], [((owned(i+c*nnode), c=0,3), i=1,nnode)])
+
+call ora_symbolic(plan, row_ptr, col_idx, peers, halo_ptr, halo_lid, comm, &
+  owned=owned, owned_order=order, ncomponent=4, force_rebuild=remeshed)
+call ora_numeric(plan, values)</code></pre>
+
+<h2 id="input">入力</h2>
+<p>局所行列は、各ランクの局所自由度番号（1 始まり）で書いた CRS です。行と列は同じ局所番号を使います。共有自由度の行には、自ランクの要素からの部分和だけを入れます。</p>
+<div class="table-wrapper" tabindex="0" role="region" aria-labelledby="tab-input">
+<table>
+<caption id="tab-input">表 1　入力の引数</caption>
+<thead><tr><th scope="col">引数</th><th scope="col">内容</th></tr></thead>
+<tbody>
+<tr><th scope="row"><code>row_ptr</code>, <code>col_idx</code></th><td>局所 CRS。<code>row_ptr</code> の末尾は非ゼロ数 + 1。行の中の列の順は問いませんが、局所番号の昇順にしておくと symbolic が速くなります（<a href="#fast">速く使うには</a>）。</td></tr>
+<tr><th scope="row"><code>values</code></th><td><code>real(real64)</code> の値を <code>col_idx</code> と同じ順に並べたもの。<code>ora_numeric</code> に渡します。</td></tr>
+<tr><th scope="row"><code>peers</code></th><td>自由度を共有する隣のランク（0 始まり）。各ランクを 1 回ずつ。</td></tr>
+<tr><th scope="row"><code>halo_ptr</code>, <code>halo_lid</code></th><td>隣のランクごとの共有自由度の局所番号。ランク対の両側で、同じ自由度を同じ順に並べます。3 ランク以上で共有する自由度は、全員が互いに登録します。</td></tr>
+<tr><th scope="row"><code>comm</code></th><td>イントラコミュニケータ（<code>use mpi</code> の整数ハンドル）。</td></tr>
+<tr><th scope="row"><code>owned</code></th><td>省略可。局所行ごとに、自ランクが所有するか。省略すると、共有するランクのうち最小のランクが所有します。<code>ora_owner_mask</code> で作れます。</td></tr>
+<tr><th scope="row"><code>owned_order</code></th><td>省略可。所有行の局所番号を、大域番号を付けたい順に並べたもの。省略すると局所番号順です。</td></tr>
+<tr><th scope="row"><code>ncomponent</code></th><td>省略可。節点あたりの成分数。渡すと、条件を満たすときに節点単位の symbolic を使います。</td></tr>
+<tr><th scope="row"><code>dedup</code></th><td>省略可。行の列をまとめる方法。昇順の並びが 16 本を超える行にだけ使い、<code>ora_dedup_hash</code>（既定）か <code>ora_dedup_sort</code> を選びます。結果はどちらでも同じです。</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2 id="result">結果</h2>
+<div class="table-wrapper" tabindex="0" role="region" aria-labelledby="tab-result">
+<table>
+<caption id="tab-result">表 2　プランから読むもの</caption>
+<thead><tr><th scope="col">成分</th><th scope="col">内容</th></tr></thead>
+<tbody>
+<tr><th scope="row"><code>plan%row_ptr</code>, <code>plan%col_ind</code>, <code>plan%val</code></th><td>所有行の CRS。<code>col_ind</code> は大域番号（<code>int64</code>）で、行の中で昇順。<code>val</code> は <code>ora_numeric</code> が埋めます。</td></tr>
+<tr><th scope="row"><code>plan%row_start</code>, <code>plan%row_end</code></th><td>所有行の大域番号の範囲。大域番号は 1 始まりで、ランク 0 から順に振ります。<code>offset = row_start-1</code>。</td></tr>
+<tr><th scope="row"><code>plan%local_to_global(i)</code></th><td>局所自由度 i の大域番号。右辺ベクトルの足し合わせや、解を共有自由度へ配る処理は呼び出し側で行います。</td></tr>
+<tr><th scope="row"><code>plan%blocked</code></th><td>節点単位の symbolic が使われたら <code>.true.</code>。</td></tr>
+</tbody>
+</table>
+</div>
+<p><code>ora_symbolic</code> の後、<code>row_ptr</code>、<code>col_ind</code>、<code>local_to_global</code> は <code>move_alloc</code> でプランから取り出してかまいません。<code>ora_numeric</code> はプラン内部の表と <code>val</code> だけを使います。<code>val</code> を取り出した場合は、<code>ora_numeric</code> の前に同じ長さで戻してください。</p>
+<p>境目の節点の行は、どのランクも自分の要素からの部分和しか持っていません。所有ランクは、移ってきた行を自分の行に足して、その行を完成させます。足し合わせの順序は決まっています。各値は +0 から始め、自ランクの値を入力の順に、続いて隣のランクから届いた値を <code>peers</code> の順に足します。そのため、同じ入力からは、ランクの到着順によらずビット単位で同じ結果になります。</p>
+
+<h2 id="fast">速く使うには</h2>
+
+<h3>大域番号の付け方を局所番号の並びにそろえる</h3>
+<p>symbolic で最も時間がかかるのは、各行の列を大域番号に直したあと、重複を除いて昇順に並べる処理です。行の列がもともと昇順の列（以下「昇順の並び」）でできていれば、その並びを先頭から比べながら 1 回の走査でまとめられます。並びの本数は、局所番号の並べ方と大域番号の付け方の組み合わせで決まります（図 2）。</p>
+
+<figure>
+<svg viewBox="0 0 760 230" role="img" aria-labelledby="fig2-title">
+<title id="fig2-title">局所番号の昇順に並んだ列が、成分ごとの大域番号では 1 本の昇順の並びに、節点ごとの大域番号では 4 本の昇順の並びになる</title>
+<g font-size="12">
+  <text x="20" y="28" fill="#60646c">局所 CRS の 1 行（局所番号の昇順、局所番号は成分ごと）</text>
+  <g transform="translate(20,40)">
+    <rect x="0" y="0" width="160" height="26" fill="#e6f4fe"/><text x="8" y="18" class="mono">u1 u2 u3 …</text>
+    <rect x="164" y="0" width="160" height="26" fill="#e9f6e9"/><text x="172" y="18" class="mono">v1 v2 v3 …</text>
+    <rect x="328" y="0" width="160" height="26" fill="#fff7c2"/><text x="336" y="18" class="mono">w1 w2 w3 …</text>
+    <rect x="492" y="0" width="160" height="26" fill="#feebe7"/><text x="500" y="18" class="mono">p1 p2 p3 …</text>
+  </g>
+  <text x="20" y="102" fill="#60646c">大域番号を成分ごとに付けた場合（<tspan class="mono">owned_order</tspan> を省略）</text>
+  <g transform="translate(20,114)">
+    <rect x="0" y="0" width="652" height="26" fill="#f0f0f3"/>
+    <text x="8" y="18" class="mono">1 2 3 … | 101 102 103 … | 201 202 … | 301 302 …</text>
+    <text x="664" y="18" fill="#2a7e3b">昇順 1 本</text>
+  </g>
+  <text x="20" y="176" fill="#60646c">大域番号を節点ごとに付けた場合（u1 v1 w1 p1 u2 …）</text>
+  <g transform="translate(20,188)">
+    <rect x="0" y="0" width="160" height="26" fill="#e6f4fe"/><text x="8" y="18" class="mono">1 5 9 …</text>
+    <rect x="164" y="0" width="160" height="26" fill="#e9f6e9"/><text x="172" y="18" class="mono">2 6 10 …</text>
+    <rect x="328" y="0" width="160" height="26" fill="#fff7c2"/><text x="336" y="18" class="mono">3 7 11 …</text>
+    <rect x="492" y="0" width="160" height="26" fill="#feebe7"/><text x="500" y="18" class="mono">4 8 12 …</text>
+    <text x="664" y="18" fill="#ab6400">昇順 4 本</text>
+  </g>
+</g>
+</svg>
+<figcaption>図 2　同じ行でも、大域番号の付け方で昇順の並びの本数が変わります。1 本ならそのまま写すだけで、数本なら先頭どうしを比べて 1 回の走査でまとめます。</figcaption>
+</figure>
+
+<ul>
+<li>昇順の並びが 1 本の行は、大域番号をそのまま写すだけです。最も速くなります。</li>
+<li>16 本以下の行は、並びの先頭どうしを比べて小さいものから取り出し、1 回の走査でまとめます。</li>
+<li>16 本を超える行（局所番号の順に並んでいない CRS など）は、ハッシュ表かソートでまとめます。1 項あたりの時間は上の 2 つより大きくなります。</li>
+</ul>
+<p>結果の CRS と値は、どの方法でまとめても同じです。局所 CRS の各行を局所番号の昇順にしておくと、多くの行が上の 2 つに入ります。</p>
+
+<h3>節点ごとに番号を付けるなら <code>ncomponent</code> を渡す</h3>
+<p><code>ncomponent</code> を渡すと、ORA は行列を節点どうしのつながり（節点グラフ）と、どの成分がどの成分と結合するかの表に分けます。重複の除去と並べ替えを節点グラフの上で行うので、扱う項の数が成分の結合数の分だけ減ります。使われる条件は README の「節点単位の symbolic」にあります。大域番号を成分ごとに付ける場合は対象外で、ふつうの処理に回ります。その場合は昇順の並びが 1 本になるので、ふつうの処理でも速く済みます。</p>
+
+<h3>キャッシュを通さない書き込み（ビルドの選択肢）</h3>
+<p>CMake で <code>-DORA_NONTEMPORAL=ON</code> を付けると、numeric が局所の値を写すだけの行を、<code>val</code> をキャッシュへ読み込まずに書きます。x86-64 と C コンパイラが要るので、既定は <code>OFF</code> です。結果のビットは変わりません。</p>
+
+<h3>目安の時間</h3>
+<div class="table-wrapper" tabindex="0" role="region" aria-labelledby="tab-time">
+<table>
+<caption id="tab-time">表 3　1 回あたりの時間（ms、ランク平均）。流体 FEM を模した 200×24×120 要素の 4 成分の格子、laurel の 1 ノード 28 ランク、1 ランクあたり入力 576 万項（<code>test/bench_ora.f90</code>）。根拠は <code>log/2026-12-19-numeric-breakdown.log</code>。</caption>
+<thead><tr><th scope="col">大域番号の付け方</th><th scope="col">symbolic の経路</th><th scope="col" class="num">symbolic</th><th scope="col" class="num">numeric</th><th scope="col" class="num">numeric（<code>ORA_NONTEMPORAL=ON</code>）</th></tr></thead>
+<tbody>
+<tr><th scope="row">節点ごと</th><td>ふつう</td><td class="num">178</td><td class="num">12.0</td><td class="num">12.0</td></tr>
+<tr><th scope="row">節点ごと</th><td>節点単位（<code>ncomponent=4</code>）</td><td class="num">100</td><td class="num">12.0</td><td class="num">12.0</td></tr>
+<tr><th scope="row">成分ごと</th><td>ふつう</td><td class="num">90</td><td class="num">12.6</td><td class="num">10.3</td></tr>
+</tbody>
+</table>
+</div>
+<p>symbolic は numeric の 7〜15 回分にあたります。非ゼロの並びが変わらない限り、symbolic は最初の 1 回だけです。</p>
+
+<h2 id="symbolic">symbolic の手順</h2>
+<ol>
+<li><strong>入力の確認と所有の決定。</strong>CRS とハローの整合を確かめ、各行の所有ランクを決めます。</li>
+<li><strong>大域番号の付与。</strong>各ランクが所有行に通し番号を付け、共有自由度の番号を隣のランクと交換します。</li>
+<li><strong>共有行の列の送受信。</strong>所有しない共有行の列（大域番号）を、所有ランクへ送ります。</li>
+<li><strong>行ごとの列のまとめ。</strong>自分の列と受け取った列を、重複なく昇順にまとめます。<a href="#fast">昇順の並び</a>の本数に応じて、写すだけ、1 回の走査、ハッシュかソートのどれかを使います。同時に、入力の各値と受け取る各値を <code>val</code> のどこへ足すかを記録します。</li>
+<li><strong>numeric 用の表の作成。</strong>送る値の位置、受け取る値の行ごとの一覧、写すだけの行の区間（入力の先頭、出力の先頭、個数、間隔）を作ります。区間で書ける行は、値ごとの格納位置を持ちません。</li>
+</ol>
+<p>節点単位の経路では、1〜4 を節点グラフの上で行い、最後に成分の結合表を使って自由度単位のプランに展開します。</p>
+
+<h2 id="numeric">numeric の手順</h2>
+<p>numeric の時間のほとんどは、<code>val</code> と入力の値をメモリから読み書きする時間です。そこで、各行を 1 回だけ触って仕上げ、通信を待つ間にも手を動かします（図 3）。</p>
+
+<figure>
+<svg viewBox="0 0 760 130" role="img" aria-labelledby="fig3-title">
+<title id="fig3-title">numeric の手順の時間の流れ。送信値を詰め、送受信を始め、受信のない行を作る間に通信が進み、受信を待ってから受信のある行を作る</title>
+<g font-size="12">
+  <text x="20" y="24" fill="#60646c">計算</text>
+  <rect x="80" y="10" width="60" height="24" fill="#c2e5ff"/><text x="86" y="27">詰める</text>
+  <rect x="142" y="10" width="40" height="24" fill="#e0e1e6"/><text x="146" y="27">開始</text>
+  <rect x="184" y="10" width="400" height="24" fill="#c9e8ca"/><text x="192" y="27">受信のない行を作る（約 9 割の行）</text>
+  <rect x="586" y="10" width="40" height="24" fill="#e0e1e6"/><text x="590" y="27">待つ</text>
+  <rect x="628" y="10" width="110" height="24" fill="#ffe28a"/><text x="634" y="27">受信のある行</text>
+  <text x="20" y="66" fill="#60646c">通信</text>
+  <rect x="184" y="52" width="420" height="24" fill="#f0f0f3" stroke="#cdced6" stroke-width="0.5"/><text x="192" y="69">隣のランクとの送受信（共有行の値）</text>
+  <path d="M80 100 H 740" stroke="#8b8d98" stroke-width="0.5" marker-end="url(#arr3)"/>
+  <text x="690" y="120" fill="#60646c">時間</text>
+</g>
+<defs><marker id="arr3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#8b8d98"/></marker></defs>
+</svg>
+<figcaption>図 3　numeric の手順。幅は時間の比のおおよそです。受信のない行のうち、各スロットにちょうど 1 つの値が入る行は区間で写し、ゼロで埋める手間も省きます。</figcaption>
+</figure>
+
+<ol>
+<li>隣のランクへ送る値を、送信バッファに詰めます。</li>
+<li>送受信を開始します（<code>MPI_Isend</code>、<code>MPI_Irecv</code>）。</li>
+<li>受信のない行を作ります。区間で書ける行は値をそのまま写し、そうでない行はゼロで埋めてから自ランクの値を足します。</li>
+<li>受信を待ちます（<code>MPI_Waitall</code>）。</li>
+<li>受信のある行を、ゼロ、自ランクの値、受け取った値の順に足して作ります。</li>
+</ol>
+
+<h2 id="build">ビルドと確認</h2>
+<p>CMake 3.24 以降と MPI 対応の Fortran コンパイラを使います。</p>
+<pre><code># プリセットはほかに gnu-release, gnu-debug, intel-llvm-debug がある
+cmake --preset intel-llvm-release
+cmake --build build/intel-llvm-release
+ctest --test-dir build/intel-llvm-release
+cmake --install build/intel-llvm-release --prefix /path/to/ora-f
+
+# キャッシュを通さない書き込みを使う場合
+cmake --preset intel-llvm-release -DORA_NONTEMPORAL=ON -DCMAKE_C_COMPILER=icx</code></pre>
+<p>利用側の CMake では <code>find_package(ora-f CONFIG REQUIRED)</code> で探し、<code>ora-f::ora-f</code> にリンクします。laurel では、リポジトリのルートから <code>sbatch test/test.slurm.sh</code>（テスト）と <code>sbatch test/bench.slurm.sh</code>（時間の測定）を投入します。ベンチの引数は環境変数 <code>ORA_BENCH_ARGS</code>、CMake の追加オプションは <code>ORA_CMAKE_ARGS</code> で渡します。</p>
+
+<h2 id="caution">注意</h2>
+<ul>
+<li><code>ora_symbolic</code>（初回と作り直し）と <code>ora_numeric</code> は通信を含みます。全ランクで同じ順に呼びます。複数のプランで同じコミュニケータを使うときも、呼び出し順を全ランクでそろえます。</li>
+<li>ORA の呼び出し中、同じコミュニケータでタグ 10、11、20 か <code>MPI_ANY_TAG</code> の受信を待たせておかないでください。</li>
+<li>入力の不整合を見つけると <code>MPI_Abort</code> します。</li>
+<li>要素は各ランクに重複なく分けてある前提です。重複領域を持つ分割では、その寄与が二重に足されます。</li>
+</ul>
+</main>
+</body>
+</html>

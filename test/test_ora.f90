@@ -47,7 +47,9 @@ contains
     integer :: xy(2,ndof), remote_xy(2,ndof)
     real(real64) :: vals(max_nz)
     logical :: owned(ndof), split_owners
-    integer, allocatable :: ordered(:)
+    integer, allocatable :: ordered(:), taken_rp(:)
+    integer(int64), allocatable :: taken_ci(:), taken_l2g(:)
+    real(real64), allocatable :: taken_val(:)
 
     call MPI_Comm_rank(comm,me,ierr)
     call MPI_Comm_size(comm,np,ierr)
@@ -128,6 +130,16 @@ contains
         call require(all(plan%col_ind == explicit_plan%col_ind),comm,'explicit min-rank global columns')
         call require(all(transfer(plan%val,0_int64,size(plan%val)) == &
           transfer(explicit_plan%val,0_int64,size(explicit_plan%val))),comm,'explicit min-rank value bits')
+        ! A caller may move the CRS arrays out of the plan; numeric needs only val handed back.
+        call move_alloc(explicit_plan%row_ptr,taken_rp)
+        call move_alloc(explicit_plan%col_ind,taken_ci)
+        call move_alloc(explicit_plan%local_to_global,taken_l2g)
+        call move_alloc(explicit_plan%val,taken_val)
+        taken_val = -1
+        call move_alloc(taken_val,explicit_plan%val)
+        call ora_numeric(explicit_plan,vals(:nz))
+        call require(all(transfer(plan%val,0_int64,size(plan%val)) == &
+          transfer(explicit_plan%val,0_int64,size(explicit_plan%val))),comm,'numeric after moving the CRS out')
       end if
       call check_reference(comm,plan,ids,rp,ci(:nz),vals(:nz),step == 3 .and. .not. split_owners, &
         node_order .and. step == 3,step == 3 .and. split_owners .and. .not. isolated)
