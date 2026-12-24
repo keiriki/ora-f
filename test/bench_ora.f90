@@ -10,8 +10,10 @@ program bench_ora
   integer, parameter :: width(nc)=[2,2,2,4], comps(4,nc)=reshape([1,4,0,0, 2,4,0,0, 3,4,0,0, 1,2,3,4],[4,nc])
   type(ora_plan) :: general, block
   integer :: ierr, me, np, a, i, j, k, c, d, p, x, y, z, qx, qy, qz, nnode, nz, nh, nb, box(4), other(4), shared(4)
-  integer :: cells(3), parts(2), peers(8), hp(9), nx
-  integer, allocatable :: node_ptr(:), node_col(:), rp(:), ci(:), hl(:), order(:)
+  integer :: cells(3), parts(2), nx
+  ! peers and hp are allocatable: ifx 2023-2024 with -fiopenmp read these main-program explicit-shape arrays
+  ! as zeros inside the internal procedure measure (host association).
+  integer, allocatable :: peers(:), hp(:), node_ptr(:), node_col(:), rp(:), ci(:), hl(:), order(:)
   logical, allocatable :: owned(:)
   real(real64), allocatable :: vals(:)
   character(16) :: arg
@@ -79,6 +81,7 @@ program bench_ora
   end do
   vals = [(sin(real(k,real64)+me),k=1,size(ci))]
 
+  allocate(peers(8),hp(9))
   nb = 0
   nh = 0
   hp(1) = 1
