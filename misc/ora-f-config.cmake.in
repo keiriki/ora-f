@@ -1,4 +1,7 @@
 @PACKAGE_INIT@
 include(CMakeFindDependencyMacro)
 find_dependency(MPI COMPONENTS Fortran)
+if(@ORA_OPENMP@)
+  find_dependency(OpenMP COMPONENTS Fortran)
+endif()
 include("${CMAKE_CURRENT_LIST_DIR}/ora-f-targets.cmake")

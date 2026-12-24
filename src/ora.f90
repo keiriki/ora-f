@@ -10,6 +10,8 @@ module ora
   ! Row column merge in ora_symbolic: hash table, or sort plus binary search.
   integer, parameter :: ora_dedup_hash=1, ora_dedup_sort=2
   integer, parameter :: ora_owner_min_rank=1, ora_owner_split=2
+  ! Rows of at most max_runs ascending runs skip the hash or sort merge.
+  integer, parameter :: max_runs = 16
 
   type :: ora_plan
     private
@@ -140,13 +142,10 @@ contains
     logical, optional, intent(in) :: owned(:), force_rebuild
     integer, optional, intent(in) :: owned_order(:), dedup, ncomponent
     integer(int64), allocatable, asynchronous :: send_meta(:), recv_meta(:), send_cols(:), recv_cols(:)
-    integer(int64), allocatable :: keys(:), columns(:)
     integer, allocatable :: owner(:), seen(:), owned_rows(:), recv_row_ptr(:), fill_pos(:), recv_order(:)
-    integer, allocatable :: meta_ptr(:), row_counts(:), touched(:), slot_of(:), row_runs(:)
-    ! Rows of at most max_runs ascending runs skip the hash or sort merge.
-    integer, parameter :: max_runs = 16
-    integer :: rank, nproc, ierr, n, nb, i, j, k, lid, peer, count_owned, row, pos, m, pass, nunique
-    integer :: last, idx, slot, width, info
+    integer, allocatable :: meta_ptr(:), row_counts(:), row_runs(:), row_unique(:)
+    integer :: rank, nproc, ierr, n, nb, i, j, k, lid, peer, count_owned, row, pos, m
+    integer :: last, idx, width, info
     integer(int64) :: local_count, candidates
     logical, allocatable :: default_owned(:)
     logical :: rebuild, inter, use_hash
@@ -326,78 +325,19 @@ contains
       if (2*candidates+1 > huge(0)) call fail(comm, 'row hash exceeds local index range')
       width = max(width,int(candidates))
     end do
-    allocate(columns(width))
-    if (use_hash) then
-      allocate(keys(2*width+1),source=0_int64)
-      allocate(touched(width),slot_of(size(keys)))
-    end if
-    allocate(plan%row_ptr(count_owned+1),plan%local_slot(size(col_idx)),row_runs(count_owned))
-    plan%row_ptr(1) = 1
-    do pass = 1, 2
-      do row = 1, count_owned
-        lid = owned_rows(row)
-        if (merge_runs(row,lid,pass)) cycle
-        nunique = 0
-        if (use_hash) then
-          do j = row_ptr(lid), row_ptr(lid+1)-1
-            call add_column(plan%local_to_global(col_idx(j)))
-          end do
-          do j = recv_row_ptr(row), recv_row_ptr(row+1)-1
-            call add_column(recv_cols(recv_order(j)))
-          end do
-        else
-          m = 0
-          do j = row_ptr(lid), row_ptr(lid+1)-1
-            m = m + 1
-            columns(m) = plan%local_to_global(col_idx(j))
-          end do
-          do j = recv_row_ptr(row), recv_row_ptr(row+1)-1
-            m = m + 1
-            columns(m) = recv_cols(recv_order(j))
-          end do
-          call sort_columns(columns(:m))
-          do j = 1, m
-            if (nunique > 0) then
-              if (columns(j) == columns(nunique)) cycle
-            end if
-            nunique = nunique + 1
-            columns(nunique) = columns(j)
-          end do
-        end if
-        if (pass == 1) then
-          last = plan%row_ptr(row)
-          call add_count(last,nunique)
-          plan%row_ptr(row+1) = last
-        else
-          if (use_hash) call sort_columns(columns(:nunique))
-          pos = plan%row_ptr(row)
-          plan%col_ind(pos:pos+nunique-1) = columns(:nunique)
-          if (use_hash) then
-            do j = 1, nunique
-              slot_of(hash_slot(keys,columns(j))) = pos+j-1
-            end do
-            do j = row_ptr(lid), row_ptr(lid+1)-1
-              slot = hash_slot(keys,plan%local_to_global(col_idx(j)))
-              plan%local_slot(j) = slot_of(slot)
-            end do
-            do j = recv_row_ptr(row), recv_row_ptr(row+1)-1
-              idx = recv_order(j)
-              plan%recv_slot(idx) = slot_of(hash_slot(keys,recv_cols(idx)))
-            end do
-          else
-            do j = row_ptr(lid), row_ptr(lid+1)-1
-              plan%local_slot(j) = pos-1 + find_column(columns(:nunique),plan%local_to_global(col_idx(j)))
-            end do
-            do j = recv_row_ptr(row), recv_row_ptr(row+1)-1
-              idx = recv_order(j)
-              plan%recv_slot(idx) = pos-1 + find_column(columns(:nunique),recv_cols(idx))
-            end do
-          end if
-        end if
-        if (use_hash) keys(touched(:nunique)) = 0_int64
-      end do
-      if (pass == 1) allocate(plan%col_ind(plan%row_ptr(count_owned+1)-1))
+    ! Pass 1 counts each row's unique columns, pass 2 writes them and the slots. Rows are independent:
+    ! each writes only its own part of col_ind, local_slot and recv_slot.
+    allocate(plan%row_ptr(count_owned+1),source=1)
+    allocate(plan%local_slot(size(col_idx)),row_runs(count_owned),row_unique(count_owned),plan%col_ind(0))
+    call merge_rows(1)
+    do row = 1, count_owned
+      last = plan%row_ptr(row)
+      call add_count(last,row_unique(row))
+      plan%row_ptr(row+1) = last
     end do
+    deallocate(plan%col_ind)
+    allocate(plan%col_ind(plan%row_ptr(count_owned+1)-1))
+    call merge_rows(2)
 
     allocate(plan%val(size(plan%col_ind)),source=0.0_real64)
     allocate(plan%send_values(size(plan%send_nz)),plan%recv_values(size(plan%recv_slot)))
@@ -414,127 +354,32 @@ contains
       total = total + extra
     end subroutine add_count
 
-    ! A row whose candidates (local entries, then received ones) form at most max_runs strictly ascending
-    ! runs is merged in one sweep that keeps taking the smallest run head; a single run is copied. This gives
-    ! the same columns and slots as the hash or sort merge. Pass 1 counts the runs of each row in row_runs.
-    ! Returns false, having written nothing, if the row has more runs.
-    recursive logical function merge_runs(row, lid, pass) ! recursive: its arrays live on the stack
-      integer, intent(in) :: row, lid, pass
-      integer :: head(max_runs), tail(max_runs), nloc, nrecv, ncand, nrun, c, t, best, first, slot0, q
-      integer(int64) :: cur(max_runs), key, previous
+    subroutine merge_rows(pass)
+      integer, intent(in) :: pass
+      integer(int64), allocatable :: columns(:), keys(:)
+      integer, allocatable :: touched(:), slot_of(:)
+      integer :: row, lid, first, q
 
-      first = row_ptr(lid)
-      nloc = row_ptr(lid+1)-first
-      q = recv_row_ptr(row)-1
-      nrecv = recv_row_ptr(row+1)-1-q
-      ncand = nloc+nrecv
-      if (pass == 1) then
-        nrun = min(ncand,1)
-        previous = 0_int64 ! global columns are positive
-        do c = 1, nloc
-          key = plan%local_to_global(col_idx(first+c-1))
-          if (key <= previous) nrun = nrun+1
-          previous = key
-        end do
-        do c = 1, nrecv
-          key = recv_cols(recv_order(q+c))
-          if (key <= previous) nrun = nrun+1
-          previous = key
-        end do
-        row_runs(row) = nrun
+      !$omp parallel private(columns, keys, touched, slot_of, row, lid, first, q)
+      allocate(columns(width))
+      if (use_hash) then
+        allocate(keys(2*width+1),source=0_int64)
+        allocate(touched(width),slot_of(size(keys)))
+      else
+        allocate(keys(0),touched(0),slot_of(0))
       end if
-      nrun = row_runs(row)
-      merge_runs = nrun <= max_runs
-      if (.not. merge_runs) return
-      slot0 = plan%row_ptr(row)-1
-
-      if (nrun <= 1) then
-        ! Already ascending: the candidates are the row's columns in order.
-        if (pass == 1) then
-          nunique = ncand
-          last = plan%row_ptr(row)
-          call add_count(last,nunique)
-          plan%row_ptr(row+1) = last
-        else
-          do c = 1, nloc
-            plan%col_ind(slot0+c) = plan%local_to_global(col_idx(first+c-1))
-            plan%local_slot(first+c-1) = slot0+c
-          end do
-          do c = 1, nrecv
-            t = recv_order(q+c)
-            plan%col_ind(slot0+nloc+c) = recv_cols(t)
-            plan%recv_slot(t) = slot0+nloc+c
-          end do
-        end if
-        return
-      end if
-
-      nrun = 0
-      do c = 1, ncand
-        if (c <= nloc) then
-          key = plan%local_to_global(col_idx(first+c-1))
-        else
-          key = recv_cols(recv_order(q+c-nloc))
-        end if
-        if (c == 1) then
-          nrun = 1
-          head(1) = 1
-        else if (key <= columns(c-1)) then
-          tail(nrun) = c-1
-          nrun = nrun+1
-          head(nrun) = c
-        end if
-        columns(c) = key
+      !$omp do schedule(dynamic,64)
+      do row = 1, count_owned
+        lid = owned_rows(row)
+        first = row_ptr(lid)
+        q = recv_row_ptr(row)-1
+        call merge_row(pass,use_hash,first,row_ptr(lid+1)-first,q,recv_row_ptr(row+1)-1-q,plan%row_ptr(row)-1, &
+          col_idx,plan%local_to_global,recv_cols,recv_order,row_runs(row),row_unique(row),plan%col_ind, &
+          plan%local_slot,plan%recv_slot,columns,keys,touched,slot_of)
       end do
-      tail(nrun) = ncand
-      cur(:nrun) = columns(head(:nrun))
-
-      nunique = 0
-      previous = 0_int64
-      do c = 1, ncand
-        best = 1
-        do t = 2, nrun
-          if (cur(t) < cur(best)) best = t
-        end do
-        key = cur(best)
-        if (key /= previous) then
-          nunique = nunique+1
-          previous = key
-          if (pass == 2) plan%col_ind(slot0+nunique) = key
-        end if
-        if (pass == 2) then
-          t = head(best)
-          if (t <= nloc) then
-            plan%local_slot(first+t-1) = slot0+nunique
-          else
-            plan%recv_slot(recv_order(q+t-nloc)) = slot0+nunique
-          end if
-        end if
-        head(best) = head(best)+1
-        if (head(best) > tail(best)) then
-          cur(best) = huge(key)
-        else
-          cur(best) = columns(head(best))
-        end if
-      end do
-      if (pass == 1) then
-        last = plan%row_ptr(row)
-        call add_count(last,nunique)
-        plan%row_ptr(row+1) = last
-      end if
-    end function merge_runs
-
-    subroutine add_column(key)
-      integer(int64), intent(in) :: key
-      integer :: h
-
-      h = hash_slot(keys,key)
-      if (keys(h) /= 0_int64) return
-      keys(h) = key
-      nunique = nunique + 1
-      touched(nunique) = h
-      columns(nunique) = key
-    end subroutine add_column
+      !$omp end do
+      !$omp end parallel
+    end subroutine merge_rows
 
     subroutine exchange_ids(send, recv, sp, rp, tag)
       integer(int64), contiguous, asynchronous, intent(in) :: send(:)
@@ -821,6 +666,164 @@ contains
 
   ! Describe each owned row that receives nothing and whose local entries hit every slot of the row exactly once
   ! as runs of constant stride. Runs shorter than min_run make the row fall back to the scattered kernel.
+  ! Merge one owned row. Its candidates are its nloc local entries (global column l2g(col_idx(first+c-1))),
+  ! then its nrecv received ones (recv_cols(recv_order(q+c))). Pass 1 sets nrun, the number of strictly
+  ! ascending runs, and nunique; pass 2 writes the unique columns to col_ind(slot0+1:slot0+nunique) and the
+  ! slot of every candidate to local_slot or recv_slot. A row of one run is copied, one of at most max_runs
+  ! runs is merged in one sweep that keeps taking the smallest run head, and longer ones use the hash table
+  ! or a sort; all give the same columns and slots. columns, keys, touched and slot_of are the calling
+  ! thread's scratch (keys all zero on entry and on return). recursive: the locals live on the stack.
+  recursive subroutine merge_row(pass, use_hash, first, nloc, q, nrecv, slot0, col_idx, l2g, recv_cols, &
+    recv_order, nrun, nunique, col_ind, local_slot, recv_slot, columns, keys, touched, slot_of)
+    integer, intent(in) :: pass, first, nloc, q, nrecv, slot0, col_idx(:), recv_order(:)
+    logical, intent(in) :: use_hash
+    integer(int64), intent(in) :: l2g(:), recv_cols(:)
+    integer, intent(inout) :: nrun, nunique, local_slot(:), recv_slot(:), touched(:), slot_of(:)
+    integer(int64), intent(inout) :: col_ind(:), columns(:), keys(:)
+    integer :: head(max_runs), tail(max_runs), ncand, c, t, best, h
+    integer(int64) :: cur(max_runs), key, previous
+
+    ncand = nloc+nrecv
+    if (pass == 1) then
+      nrun = min(ncand,1)
+      previous = 0_int64 ! global columns are positive
+      do c = 1, ncand
+        if (c <= nloc) then
+          key = l2g(col_idx(first+c-1))
+        else
+          key = recv_cols(recv_order(q+c-nloc))
+        end if
+        if (key <= previous) nrun = nrun+1
+        previous = key
+      end do
+    end if
+
+    if (nrun <= 1) then
+      ! Already ascending: the candidates are the row's columns in order.
+      nunique = ncand
+      if (pass == 1) return
+      do c = 1, nloc
+        col_ind(slot0+c) = l2g(col_idx(first+c-1))
+        local_slot(first+c-1) = slot0+c
+      end do
+      do c = 1, nrecv
+        t = recv_order(q+c)
+        col_ind(slot0+nloc+c) = recv_cols(t)
+        recv_slot(t) = slot0+nloc+c
+      end do
+      return
+    end if
+
+    if (nrun <= max_runs) then
+      nrun = 0
+      do c = 1, ncand
+        if (c <= nloc) then
+          key = l2g(col_idx(first+c-1))
+        else
+          key = recv_cols(recv_order(q+c-nloc))
+        end if
+        if (c == 1) then
+          nrun = 1
+          head(1) = 1
+        else if (key <= columns(c-1)) then
+          tail(nrun) = c-1
+          nrun = nrun+1
+          head(nrun) = c
+        end if
+        columns(c) = key
+      end do
+      tail(nrun) = ncand
+      cur(:nrun) = columns(head(:nrun))
+      nunique = 0
+      previous = 0_int64
+      do c = 1, ncand
+        best = 1
+        do t = 2, nrun
+          if (cur(t) < cur(best)) best = t
+        end do
+        key = cur(best)
+        if (key /= previous) then
+          nunique = nunique+1
+          previous = key
+          if (pass == 2) col_ind(slot0+nunique) = key
+        end if
+        if (pass == 2) then
+          t = head(best)
+          if (t <= nloc) then
+            local_slot(first+t-1) = slot0+nunique
+          else
+            recv_slot(recv_order(q+t-nloc)) = slot0+nunique
+          end if
+        end if
+        head(best) = head(best)+1
+        if (head(best) > tail(best)) then
+          cur(best) = huge(key)
+        else
+          cur(best) = columns(head(best))
+        end if
+      end do
+      return
+    end if
+
+    nunique = 0
+    if (use_hash) then
+      do c = 1, ncand
+        if (c <= nloc) then
+          key = l2g(col_idx(first+c-1))
+        else
+          key = recv_cols(recv_order(q+c-nloc))
+        end if
+        h = hash_slot(keys,key)
+        if (keys(h) /= 0_int64) cycle
+        keys(h) = key
+        nunique = nunique+1
+        touched(nunique) = h
+        columns(nunique) = key
+      end do
+    else
+      do c = 1, ncand
+        if (c <= nloc) then
+          columns(c) = l2g(col_idx(first+c-1))
+        else
+          columns(c) = recv_cols(recv_order(q+c-nloc))
+        end if
+      end do
+      call sort_columns(columns(:ncand))
+      do c = 1, ncand
+        if (nunique > 0) then
+          if (columns(c) == columns(nunique)) cycle
+        end if
+        nunique = nunique+1
+        columns(nunique) = columns(c)
+      end do
+    end if
+    if (pass == 2) then
+      if (use_hash) call sort_columns(columns(:nunique))
+      col_ind(slot0+1:slot0+nunique) = columns(:nunique)
+      if (use_hash) then
+        do c = 1, nunique
+          slot_of(hash_slot(keys,columns(c))) = slot0+c
+        end do
+        do c = 1, nloc
+          local_slot(first+c-1) = slot_of(hash_slot(keys,l2g(col_idx(first+c-1))))
+        end do
+        do c = 1, nrecv
+          t = recv_order(q+c)
+          recv_slot(t) = slot_of(hash_slot(keys,recv_cols(t)))
+        end do
+      else
+        do c = 1, nloc
+          local_slot(first+c-1) = slot0 + find_column(columns(:nunique),l2g(col_idx(first+c-1)))
+        end do
+        do c = 1, nrecv
+          t = recv_order(q+c)
+          recv_slot(t) = slot0 + find_column(columns(:nunique),recv_cols(t))
+        end do
+      end if
+    end if
+    if (use_hash) keys(touched(:nunique)) = 0_int64
+  end subroutine merge_row
+
   subroutine find_runs(plan)
     type(ora_plan), intent(inout) :: plan
     integer, parameter :: min_run = 4
@@ -951,6 +954,7 @@ contains
     real(real64), intent(out) :: send_values(nsend)
     integer :: j
 
+    !$omp parallel do schedule(static)
     do j = 1, nsend
       send_values(j) = values(send_nz(j))
     end do
@@ -977,6 +981,9 @@ contains
     end interface
 #endif
 
+    ! Rows are independent and each sums in a fixed order, so threads do not change the bits.
+    !$omp parallel private(r, j, k, q, src, dst, stride)
+    !$omp do schedule(dynamic,64)
     do r = 1, nrow
       if (recv_row_ptr(r+1) /= recv_row_ptr(r)) cycle
       if (run_ptr(r+1) > run_ptr(r)) then
@@ -1005,9 +1012,11 @@ contains
         val(k) = val(k) + values(j)
       end do
     end do
+    !$omp end do nowait
 #ifdef ORA_NONTEMPORAL
-    call ora_store_fence()
+    call ora_store_fence() ! each thread orders its own non-temporal stores
 #endif
+    !$omp end parallel
   end subroutine local_rows
 
   subroutine received_rows(nrow, nval, nin, nrecv, nslot, row_ptr, own_ranges, recv_row_ptr, slot_ptr, local_slot, &
@@ -1018,6 +1027,7 @@ contains
     real(real64), intent(inout) :: val(nval)
     integer :: r, j, k, q
 
+    !$omp parallel do schedule(dynamic,64) private(j, k, q)
     do r = 1, nrow
       if (recv_row_ptr(r+1) == recv_row_ptr(r)) cycle
       val(row_ptr(r):row_ptr(r+1)-1) = 0.0_real64

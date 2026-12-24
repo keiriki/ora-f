@@ -27,6 +27,12 @@ if(ORA_NONTEMPORAL)
   target_compile_definitions(ora-f PRIVATE ORA_NONTEMPORAL)
 endif()
 
+option(ORA_OPENMP "ora_symbolic and ora_numeric: split the owned rows over OpenMP threads" OFF)
+if(ORA_OPENMP)
+  find_package(OpenMP REQUIRED COMPONENTS Fortran)
+  target_link_libraries(ora-f PUBLIC OpenMP::OpenMP_Fortran)
+endif()
+
 install(TARGETS ora-f EXPORT ora-f-targets)
 install(FILES "${module_dir}/ora.mod" DESTINATION "${install_module_dir}")
 install(EXPORT ora-f-targets NAMESPACE ora-f:: DESTINATION "${package_dir}")
