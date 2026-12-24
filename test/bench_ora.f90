@@ -104,6 +104,7 @@ program bench_ora
 
   allocate(owned(nc*nnode))
   call ora_owner_mask(peers(:nb),hp(:nb+1),hl(:nh),me,owned)
+  print '(a,i0,a,i0,a,i0,a,*(1x,i0))', 'DIAG main rank ',me,' nb=',nb,' nh=',nh,' hp=',hp(:nb+1)
   order = pack([((i+c*nnode,c=0,nc-1),i=1,nnode)],[((owned(i+c*nnode),c=0,nc-1),i=1,nnode)])
   if (me == 0) print '(a,3(1x,i0),a,2(1x,i0),a,i0)', 'elements',cells,', x-z split',parts,', local nonzeros on rank 0: ',size(ci)
   if (me == 0) print '(a24,4a12)', '[ms]','mean','max','first mean','first max'
@@ -125,6 +126,7 @@ contains
     real(real64) :: symbolic(nrepeat), numeric(nrepeat), start
     integer :: step
 
+    print '(a,i0,a,i0,a,i0,a,*(1x,i0))', 'DIAG measure rank ',me,' nb=',nb,' nh=',nh,' hp=',hp(:nb+1)
     do step = 1, nrepeat
       call MPI_Barrier(MPI_COMM_WORLD,ierr)
       start = MPI_Wtime()
