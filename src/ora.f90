@@ -174,7 +174,12 @@ contains
     nb = size(peers)
     if (n < 0 .or. .not. valid_ptr(row_ptr,size(col_idx))) call fail(comm, 'invalid CRS row_ptr')
     if (any(col_idx < 1 .or. col_idx > n)) call fail(comm, 'CRS column out of range')
-    if (size(halo_ptr) /= nb+1 .or. .not. valid_ptr(halo_ptr,size(halo_lid))) call fail(comm, 'invalid halo_ptr')
+    if (size(halo_ptr) /= nb+1 .or. .not. valid_ptr(halo_ptr,size(halo_lid))) then
+      write(error_unit,'(a,i0,a,i0,a,i0,a,i0,a,*(1x,i0))') 'DIAG rank ',rank,' size(peers)=',nb,' size(halo_ptr)=', &
+        size(halo_ptr),' size(halo_lid)=',size(halo_lid),' halo_ptr=',halo_ptr
+      write(error_unit,'(a,*(1x,i0))') 'DIAG peers=',peers
+      call fail(comm, 'invalid halo_ptr')
+    end if
     if (any(halo_lid < 1 .or. halo_lid > n)) call fail(comm, 'halo DOF out of range')
     if (any(peers < 0 .or. peers >= nproc .or. peers == rank)) call fail(comm, 'invalid halo rank')
 
